@@ -13,4 +13,4 @@
     -x \"src/mecab_controller/support/libmecab.2.dylib\" \
     -x \"src/mecab_controller/support/mecab.mac\" \
     -x \"src/mecab_controller/support/mecab.lin\"")
-         (projectile-project-test-cmd . "uv run test.py"))))
+         (projectile-project-test-cmd . "uv run python -m pytest tests"))))

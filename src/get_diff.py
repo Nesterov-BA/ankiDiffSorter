@@ -218,11 +218,12 @@ def calculate_notes_difficulties(deck, field, mature_list, young_list):
         raise RuntimeError("Collection not available")
     # notes = get_notes_from_deck(deck)
     cards = get_new_card_from_deck(deck)
+    new_card_ids = {c.id for c in cards}  # Исправление 1
     all_cards = get_cards_from_deck(deck_name=deck)
-    total = len(cards)
+    total = len(all_cards)
     mw.progress.start(
-        label=f"Calculating difficulties for {len(cards)} new cards…",
-        max=len(cards),
+        label=f"Calculating difficulties for {len(all_cards)} cards…",
+        max=len(all_cards),
         immediate=True,  # show immediately
     )
     mw.app.processEvents()
@@ -234,13 +235,13 @@ def calculate_notes_difficulties(deck, field, mature_list, young_list):
         difficulty, formatted_sentence, all_headwords, all_unknowns = _analyze(
             sentence, mature_list, young_list, mecab
         )
-        note["Comment"] = ""
+        note["Comment"] = str(difficulty)
         note["am-highlighted"] = formatted_sentence
         note["am-all-morphs"] = all_headwords
         note["am-unknown-morphs"] = all_unknowns
-        if card in cards:
+        if card.id in new_card_ids:  # Исправление 2
             card.due = difficulty
-            card.flush()  # save the change
+        mw.col.update_card(card)  # Исправление 3
         mw.col.update_note(note)
         mw.progress.update(
             label=f"Calculating card difficulties {idx}/{total}…", value=idx

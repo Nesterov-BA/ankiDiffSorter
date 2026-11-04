@@ -26,7 +26,7 @@ def get_config():
         default_config = {
             "deck_name": "Mining",
             "word_field": "Word",
-            "sentence_field": "Sentence",
+            "sentence_field": "SentenceReading",
         }
         mw.addonManager.writeConfig(__name__, default_config)
         return default_config
