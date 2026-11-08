@@ -1,5 +1,7 @@
 {
-  "deck_name": "Mining",
-  "word_field": "Word",
-  "sentence_field": "Sentence"
+    "deck_name": "Mining",
+    "word_field": "Word",
+    "sentence_field": "SentenceReading",
+    "kanji_deck": "Kanji",
+    "kanji_field": "Kanji"
 }

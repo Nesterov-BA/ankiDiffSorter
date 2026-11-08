@@ -1,10 +1,99 @@
 import re
 
 from aqt import mw
+from aqt.utils import showInfo, tooltip
 
 from . import mecab_controller
 from .furigana import AnnotatedText
 from .mecab_controller.basic_types import PartOfSpeech
+
+from collections import Counter
+
+
+def count_kanji(words, kanji_list):
+    counts = Counter("".join(words))
+    return {k: counts[k] for k in kanji_list}
+
+
+def sort_kanji_deck_by_mining_freq(
+    words_deck: str, word_field: str, kanji_deck: str, kanji_field: str
+):
+    """
+    Сортирует Due ТОЛЬКО у новых карточек (Recall/Recognition)
+    в целевой колоде на основе частоты кандзи в исходной колоде.
+    """
+    if mw is None or mw.col is None:
+        raise RuntimeError("Collection not available")
+    tooltip("Starting sort")
+    # 1. Получаем ВСЕ карточки целевой колоды
+    kanji_cards = get_cards_from_deck(kanji_deck)
+
+    # Оставляем ТОЛЬКО новые карточки (type == 0)
+    new_kanji_cards = [c for c in kanji_cards if c.type == 0]
+
+    if not new_kanji_cards:
+        print("В колоде нет новых карточек для сортировки.")
+        return
+
+    # Собираем уникальные заметки, у которых есть новые карточки
+    new_kanji_notes = {card.note().id: card.note() for card in new_kanji_cards}
+
+    kanji_pattern = re.compile(r"[\u4e00-\u9faf]")
+    kanji_set = set()
+
+    for note in new_kanji_notes.values():
+        if kanji_field in note:
+            kanji_set.update(kanji_pattern.findall(note[kanji_field]))
+
+    kanji_list = list(kanji_set)
+    if not kanji_list:
+        print("Кандзи не найдены.")
+        return
+
+    # 2. Получаем слова из Mining и считаем частоту
+    print(f"Сбор слов из {words_deck}...")
+    words = get_field_values_from_deck(words_deck, word_field)
+    words = [w for w in words if w]
+
+    print("Подсчет частоты...")
+    freqs = count_kanji(words, kanji_list)
+
+    # 3. Составляем карту рангов
+    sorted_kanji = sorted(freqs.items(), key=lambda x: (-x[1], x[0]))
+    # kanji_to_rank = {kanji: rank for rank, (kanji, _) in enumerate(sorted_kanji, 1)}
+
+    # # 4. Обновляем Due
+    total = len(new_kanji_notes)
+    mw.progress.start(label=f"Сортировка {total} кандзи...", max=total, immediate=True)
+    mw.app.processEvents()
+
+    tooltip("Enter loop")
+    tooltip(f"{sorted_kanji}")
+    kanji_chars_list = []
+    for idx, note in enumerate(new_kanji_notes.values(), 1):
+        kanji_chars = note[kanji_field]
+        kanji_chars_list.append(kanji_chars)
+
+        #     if kanji_chars:
+        #         k = kanji_chars[0]
+        #         rank = kanji_to_rank.get(k, 99999)
+
+        #         # note.cards() возвращает ВСЕ карточки заметки (и новые, и повторенные)
+        #         for card in note.cards():
+        #             # Жесткая проверка: обновляем только если карточка абсолютно новая
+        #             if card.type == 0:
+        #                 card.due = rank
+        #                 mw.col.update_card(card)  # Сохраняем изменения карточки
+
+        # mw.progress.update(value=idx)
+        mw.progress.update(label=f"Current kanji {idx}/{total}…", value=idx)
+        mw.app.processEvents()
+
+    mw.progress.finish()
+    tooltip(f"{kanji_chars_list}")
+    # showInfo(kanji_to_rank)
+    print("Готово! Due обновлен только у новых карточек.")
+    return sorted_kanji
 
 
 def get_cards_by_tag(tag):
@@ -140,29 +229,53 @@ def _analyze(sentence, mature_list, young_list, mecab):
     """Tokenize (furigana-aware), classify and highlight in one pass."""
     annotated, tokens = _plain_tokens(sentence, mecab)
     spans = _token_spans(annotated, tokens)
-    difficulty = 0
+
+    young_count = 0
     segments = []
     headwords = []
-    unknown_headwords = []
+    unknown_headwords = set()
     for token, span in zip(tokens, spans):
         headword = token.headword
         headwords.append(headword)
+
         if headword in mature_list:
             status = "known"
         elif headword in young_list:
-            difficulty += 1000
+            young_count += 1
             status = "learning"
         elif token.part_of_speech is not PartOfSpeech.symbol and is_japanese(
             token.word
         ):
-            difficulty += 1000000
+            unknown_headwords.add(headword)
             status = "unknown"
-            unknown_headwords.append(headword)
         else:
             status = None
+
         if status is not None and span is not None:
             segments.append((span[0], span[1], status))
+
     formatted_sentence = annotated.render(segments)
+
+    u_count = len(unknown_headwords)
+
+    # Базовый штраф по логике i+1
+    if u_count == 0:
+        base_difficulty = 0
+    elif u_count == 1:
+        base_difficulty = 100
+    elif u_count == 2:
+        base_difficulty = 1000
+    else:
+        base_difficulty = 10000 + (u_count * 1000)
+
+    # Штраф за молодые слова (делим на 10, они легче)
+    young_penalty = young_count * 10
+
+    # Штраф за длину предложения (чтобы не свалить в кучу длинные тексты)
+    length_penalty = int(len(tokens) * 0.5)
+
+    difficulty = base_difficulty + young_penalty + length_penalty
+
     return (
         difficulty,
         formatted_sentence,

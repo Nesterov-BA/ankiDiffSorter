@@ -13,6 +13,7 @@ from .src.get_diff import (
     calculate_notes_difficulties,
     get_mature_words,
     get_young_words,
+    sort_kanji_deck_by_mining_freq,
 )
 
 # Initialize the controller
@@ -27,6 +28,8 @@ def get_config():
             "deck_name": "Mining",
             "word_field": "Word",
             "sentence_field": "SentenceReading",
+            "kanji_deck": "Kanji",
+            "kanji_field": "Kanji",
         }
         mw.addonManager.writeConfig(__name__, default_config)
         return default_config
@@ -51,9 +54,24 @@ def test_function() -> None:
         tooltip("Collection not available")
 
 
+def sort_kanji():
+    cfg = get_config()
+    words_deck = cfg["deck_name"]
+    word_field = cfg["word_field"]
+    kanji_deck = cfg["kanji_deck"]
+    kanji_field = cfg["kanji_field"]
+    kanji_dict = sort_kanji_deck_by_mining_freq(
+        words_deck, word_field, kanji_deck, kanji_field
+    )
+    # showInfo(kanji_dict)
+
+
 # create a new menu item, "test"
 action = QAction("Difficulty based reorder", mw)
+kanji_button = QAction("Sort kanji", mw)
 # set it to call testFunction when it's clicked
 qconnect(action.triggered, test_function)
+qconnect(kanji_button.triggered, sort_kanji)
 # and add it to the tools menu
 mw.form.menuTools.addAction(action)
+mw.form.menuTools.addAction(kanji_button)
