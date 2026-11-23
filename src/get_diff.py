@@ -1,7 +1,6 @@
 import re
 
 from aqt import mw
-from aqt.utils import showInfo, tooltip
 
 from . import mecab_controller
 from .furigana import AnnotatedText
@@ -24,7 +23,7 @@ def sort_kanji_deck_by_mining_freq(
     """
     if mw is None or mw.col is None:
         raise RuntimeError("Collection not available")
-    tooltip("Starting sort")
+
     # 1. Получаем ВСЕ карточки целевой колоды
     kanji_cards = get_cards_from_deck(kanji_deck)
 
@@ -50,7 +49,6 @@ def sort_kanji_deck_by_mining_freq(
         print("Кандзи не найдены.")
         return
 
-    # 2. Получаем слова из Mining и считаем частоту
     print(f"Сбор слов из {words_deck}...")
     words = get_field_values_from_deck(words_deck, word_field)
     words = [w for w in words if w]
@@ -58,41 +56,31 @@ def sort_kanji_deck_by_mining_freq(
     print("Подсчет частоты...")
     freqs = count_kanji(words, kanji_list)
 
-    # 3. Составляем карту рангов
     sorted_kanji = sorted(freqs.items(), key=lambda x: (-x[1], x[0]))
-    # kanji_to_rank = {kanji: rank for rank, (kanji, _) in enumerate(sorted_kanji, 1)}
+    kanji_to_rank = {kanji: rank for rank, (kanji, _) in enumerate(sorted_kanji, 1)}
 
-    # # 4. Обновляем Due
     total = len(new_kanji_notes)
     mw.progress.start(label=f"Сортировка {total} кандзи...", max=total, immediate=True)
     mw.app.processEvents()
 
-    tooltip("Enter loop")
-    tooltip(f"{sorted_kanji}")
-    kanji_chars_list = []
     for idx, note in enumerate(new_kanji_notes.values(), 1):
-        kanji_chars = note[kanji_field]
-        kanji_chars_list.append(kanji_chars)
+        kanji_char = note[kanji_field]
 
-        #     if kanji_chars:
-        #         k = kanji_chars[0]
-        #         rank = kanji_to_rank.get(k, 99999)
+        rank = kanji_to_rank[kanji_char]
+        frequency = freqs[kanji_char]
 
-        #         # note.cards() возвращает ВСЕ карточки заметки (и новые, и повторенные)
-        #         for card in note.cards():
-        #             # Жесткая проверка: обновляем только если карточка абсолютно новая
-        #             if card.type == 0:
-        #                 card.due = rank
-        #                 mw.col.update_card(card)  # Сохраняем изменения карточки
+        for card in note.cards():
+            if card.type == 0:
+                note["Keyword"] = str(rank)
+                note["Frequency"] = str(frequency)
+                card.due = rank
+                mw.col.update_card(card)  # Сохраняем изменения карточки
 
-        # mw.progress.update(value=idx)
+        mw.col.update_note(note)
         mw.progress.update(label=f"Current kanji {idx}/{total}…", value=idx)
         mw.app.processEvents()
 
     mw.progress.finish()
-    tooltip(f"{kanji_chars_list}")
-    # showInfo(kanji_to_rank)
-    print("Готово! Due обновлен только у новых карточек.")
     return sorted_kanji
 
 
