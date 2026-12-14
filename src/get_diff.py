@@ -1,12 +1,11 @@
 import re
+from collections import Counter, defaultdict
 
 from aqt import mw
 
 from . import mecab_controller
 from .furigana import AnnotatedText
 from .mecab_controller.basic_types import PartOfSpeech
-
-from collections import Counter
 
 
 def count_kanji(words, kanji_list):
@@ -314,41 +313,76 @@ def get_field_difficulties(deck, field, mature_list, young_list):
 
 
 def calculate_notes_difficulties(deck, field, mature_list, young_list):
+    col = mw.col
+    mature_list = set(mature_list)
+    young_list = set(young_list)
     mecab = mecab_controller.MecabController()
-    if mw is None or mw.col is None:
-        raise RuntimeError("Collection not available")
-    # notes = get_notes_from_deck(deck)
-    cards = get_new_card_from_deck(deck)
-    new_card_ids = {c.id for c in cards}  # Исправление 1
-    all_cards = get_cards_from_deck(deck_name=deck)
-    total = len(all_cards)
-    mw.progress.start(
-        label=f"Calculating difficulties for {len(all_cards)} cards…",
-        max=len(all_cards),
-        immediate=True,  # show immediately
+
+    deck_id = col.decks.by_name(deck)["id"]
+
+    rows = col.db.all(
+        "SELECT id, nid, type, due FROM cards WHERE did = ?",
+        deck_id,
     )
-    mw.app.processEvents()
-    idx = 0
-    for card in all_cards:
-        idx += 1
-        note = card.note()
-        sentence = note[field]
-        difficulty, formatted_sentence, all_headwords, all_unknowns = _analyze(
-            sentence, mature_list, young_list, mecab
-        )
-        note["Comment"] = str(difficulty)
-        note["am-highlighted"] = formatted_sentence
-        note["am-all-morphs"] = all_headwords
-        note["am-unknown-morphs"] = all_unknowns
-        if card.id in new_card_ids:  # Исправление 2
-            card.due = difficulty
-        mw.col.update_card(card)  # Исправление 3
-        mw.col.update_note(note)
-        mw.progress.update(
-            label=f"Calculating card difficulties {idx}/{total}…", value=idx
-        )
-        mw.app.processEvents()
-    mw.progress.finish()
+
+    groups = defaultdict(list)
+
+    for cid, nid, card_type, due in rows:
+        groups[nid].append((cid, card_type, due))
+
+    notes_to_update = []
+    cards_to_update = []
+    total = len(groups)
+
+    mw.progress.start(
+        label="Calculating difficulties...",
+        max=total,
+        immediate=True,
+    )
+
+    try:
+        for idx, (nid, cards) in enumerate(groups.items(), 1):
+            note = col.get_note(nid)
+
+            difficulty, formatted, headwords, unknowns = _analyze(
+                note[field], mature_list, young_list, mecab
+            )
+
+            fields = {
+                "Comment": str(difficulty),
+                "am-highlighted": formatted,
+                "am-all-morphs": headwords,
+                "am-unknown-morphs": unknowns,
+            }
+
+            changed = False
+
+            for name, value in fields.items():
+                if note[name] != value:
+                    note[name] = value
+                    changed = True
+
+            if changed:
+                notes_to_update.append(note)
+
+            for cid, card_type, due in cards:
+                if card_type == 0 and due != difficulty:
+                    card = col.get_card(cid)
+                    card.due = difficulty
+                    cards_to_update.append(card)
+
+            if idx % 100 == 0 or idx == total:
+                mw.progress.update(value=idx)
+                mw.app.processEvents()
+
+        if notes_to_update:
+            col.update_notes(notes_to_update)
+
+        if cards_to_update:
+            col.update_cards(cards_to_update)
+
+    finally:
+        mw.progress.finish()
 
 
 def get_young_words(deck_name, field_name):
