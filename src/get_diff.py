@@ -1,86 +1,225 @@
 import re
-from collections import Counter, defaultdict
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from aqt import mw
 
 from . import mecab_controller
 from .furigana import AnnotatedText
 from .mecab_controller.basic_types import PartOfSpeech
+from .mecab_controller.format import format_output
+from .mecab_controller.kana_conv import is_kana_str, to_hiragana, to_katakana
+from .stories import load_stories, story_candidates, story_field_options, story_updates
+
+
+SENTENCE_OUTPUT_FIELDS = (
+    "Comment",
+    "am-highlighted",
+    "am-all-morphs",
+    "am-unknown-morphs",
+)
+KANJI_PATTERN = re.compile(r"[\u4e00-\u9faf]")
+
+
+def _collection():
+    if mw is None or mw.col is None:
+        raise RuntimeError("Collection not available")
+    return mw.col
+
+
+def _deck_rows(col, deck_name):
+    if not isinstance(deck_name, str) or not deck_name.strip():
+        raise ValueError("A deck name must be configured")
+    deck = col.decks.by_name(deck_name)
+    if deck is None:
+        raise ValueError(f"Deck '{deck_name}' not found")
+
+    if deck["dyn"]:
+        raise ValueError(f"Choose a regular deck instead of filtered deck '{deck_name}'")
+
+    for deck_id in col.decks.deck_and_child_ids(deck["id"]):
+        yield from col.db.all(
+            "SELECT id, nid, type, queue, due FROM cards WHERE did = ? AND odid = 0",
+            deck_id,
+        )
+
+
+def _new_cards(rows):
+    for cid, nid, card_type, queue, due in rows:
+        if card_type == 0 and queue == 0:
+            yield cid, nid, due
+
+
+class PositionChange(NamedTuple):
+    text: str
+    card_id: int
+    before: int
+    after: int
+
+
+class FieldChange(NamedTuple):
+    note_id: int
+    name: str
+    before: str
+    after: str
+
+
+@dataclass
+class ReorderPlan:
+    deck_name: str
+    positions: list[PositionChange] = field(default_factory=list)
+    fields: list[FieldChange] = field(default_factory=list)
+
+    def add_fields(self, note, values):
+        for name, value in values.items():
+            if name not in note:
+                raise ValueError(f"Note {note.id} is missing the field '{name}'")
+            if note[name] != value:
+                self.fields.append(FieldChange(note.id, name, note[name], value))
+
+    def add_note(self, note, values, text, cards, position):
+        self.add_fields(note, values)
+        for cid, due in cards:
+            if due != position:
+                self.positions.append(PositionChange(text, cid, due, position))
+
+
+def apply_plan(col, title, plan):
+    if not (plan.fields or plan.positions):
+        return
+    if _collection() is not col:
+        raise ValueError("The collection changed. Open the preview again.")
+    deck = col.decks.by_name(plan.deck_name)
+    if deck is None or deck["dyn"]:
+        raise ValueError("The target deck changed. Open the preview again.")
+    deck_ids = set(col.decks.deck_and_child_ids(deck["id"]))
+    notes = {}
+    for change in plan.fields:
+        if change.note_id not in notes:
+            notes[change.note_id] = col.get_note(change.note_id)
+        note = notes[change.note_id]
+        if change.name not in note or note[change.name] != change.before:
+            raise ValueError("A note changed. Open the preview again.")
+        note[change.name] = change.after
+    cards = []
+    for change in plan.positions:
+        card = col.get_card(change.card_id)
+        if (card.did not in deck_ids or card.odid or card.type != 0
+                or card.queue != 0 or card.due != change.before):
+            raise ValueError("A card changed. Open the preview again.")
+        card.due = change.after
+        cards.append(card)
+    _apply_changes(col, title, list(notes.values()), cards)
+
+
+def _apply_changes(col, label, notes, cards):
+    if not notes and not cards:
+        return
+    if _collection() is not col:
+        raise RuntimeError("The collection changed during preparation")
+
+    undo_target = col.add_custom_undo_entry(label)
+    try:
+        if notes and col.update_notes(notes).card:
+            raise ValueError(
+                "Saving the generated fields would change which cards a note creates. "
+                "Check templates that use the generated fields."
+            )
+        if cards:
+            col.update_cards(cards)
+    except Exception:
+        try:
+            col.merge_undo_entries(undo_target)
+            col.undo()
+        except Exception as rollback_error:
+            raise RuntimeError(
+                "Reordering failed and Anki could not restore the previous state. "
+                "Check the collection and Anki's Undo menu before retrying."
+            ) from rollback_error
+        # Undo creates a redo entry. Prevent replay of the incomplete changes.
+        col.add_custom_undo_entry("Reorder rolled back")
+        raise
+    col.merge_undo_entries(undo_target)
 
 
 def count_kanji(words, kanji_list):
-    counts = Counter("".join(words))
-    return {k: counts[k] for k in kanji_list}
+    targets = set(kanji_list)
+    counts = Counter(char for word in words for char in word if char in targets)
+    return {kanji: counts[kanji] for kanji in targets}
 
 
 def sort_kanji_deck_by_mining_freq(
-    words_deck: str, word_field: str, kanji_deck: str, kanji_field: str
+    words_deck: str, word_field: str, kanji_deck: str, kanji_field: str, *, story_config=None
 ):
-    """
-    Сортирует Due ТОЛЬКО у новых карточек (Recall/Recognition)
-    в целевой колоде на основе частоты кандзи в исходной колоде.
-    """
-    if mw is None or mw.col is None:
-        raise RuntimeError("Collection not available")
+    plan, ranked = plan_kanji(
+        words_deck, word_field, kanji_deck, kanji_field, story_config=story_config
+    )
+    apply_plan(_collection(), "Sort kanji", plan)
+    return ranked
 
-    # 1. Получаем ВСЕ карточки целевой колоды
-    kanji_cards = get_cards_from_deck(kanji_deck)
 
-    # Оставляем ТОЛЬКО новые карточки (type == 0)
-    new_kanji_cards = [c for c in kanji_cards if c.type == 0]
+def kanji_story_fields(word_field, kanji_field, config):
+    options = story_field_options(config)
+    destinations = {name for aliases in options for name in aliases}
+    for name in (word_field, kanji_field):
+        if name == "Frequency" or name in destinations:
+            raise ValueError(f"{name} is an output field. Configure a different source field.")
+    for name in ("Frequency", "Keyword", *SENTENCE_OUTPUT_FIELDS, config.get("sentence_field")):
+        if isinstance(name, str) and name in destinations:
+            raise ValueError(f"Choose another story field. '{name}' is already in use.")
+    return options
 
-    if not new_kanji_cards:
-        print("В колоде нет новых карточек для сортировки.")
-        return
 
-    # Собираем уникальные заметки, у которых есть новые карточки
-    new_kanji_notes = {card.note().id: card.note() for card in new_kanji_cards}
+def plan_kanji(words_deck, word_field, kanji_deck, kanji_field, *, story_config=None):
+    """Prepare story updates for the deck tree and rank eligible new cards."""
+    col = _collection()
+    story_fields = kanji_story_fields(word_field, kanji_field, story_config or {})
 
-    kanji_pattern = re.compile(r"[\u4e00-\u9faf]")
-    kanji_set = set()
+    rows = list(_deck_rows(col, kanji_deck))
+    groups = {row[1]: [] for row in rows}
+    for cid, nid, due in _new_cards(rows):
+        groups[nid].append((cid, due))
+    plan = ReorderPlan(kanji_deck)
+    if not groups:
+        return plan, []
 
-    for note in new_kanji_notes.values():
-        if kanji_field in note:
-            kanji_set.update(kanji_pattern.findall(note[kanji_field]))
+    mw.progress.start(label="Ranking kanji…", immediate=True)
+    try:
+        targets = {}
+        stories = None
+        for nid, eligible_cards in groups.items():
+            note = col.get_note(nid)
+            kanji = note[kanji_field] if kanji_field in note else ""
+            if eligible_cards:
+                if not KANJI_PATTERN.fullmatch(kanji):
+                    raise ValueError(f"Note {nid} needs a single kanji in '{kanji_field}'")
+                targets[nid] = (note, kanji)
+            if story_fields and kanji and (fields := story_candidates(note, story_fields)):
+                if stories is None:
+                    stories = load_stories()
+                if kanji in stories:
+                    plan.add_fields(note, story_updates(fields, stories[kanji]))
 
-    kanji_list = list(kanji_set)
-    if not kanji_list:
-        print("Кандзи не найдены.")
-        return
+        if not targets:
+            return plan, []
 
-    print(f"Сбор слов из {words_deck}...")
-    words = get_field_values_from_deck(words_deck, word_field)
-    words = [w for w in words if w]
+        source_ids = dict.fromkeys(row[1] for row in _deck_rows(col, words_deck))
+        kanji_set = {kanji for _, kanji in targets.values()}
+        words = (
+            note[word_field]
+            for note in map(col.get_note, source_ids)
+            if word_field in note
+        )
+        counts = count_kanji(words, kanji_set)
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        ranks = {kanji: rank for rank, (kanji, _) in enumerate(ranked, 1)}
 
-    print("Подсчет частоты...")
-    freqs = count_kanji(words, kanji_list)
-
-    sorted_kanji = sorted(freqs.items(), key=lambda x: (-x[1], x[0]))
-    kanji_to_rank = {kanji: rank for rank, (kanji, _) in enumerate(sorted_kanji, 1)}
-
-    total = len(new_kanji_notes)
-    mw.progress.start(label=f"Сортировка {total} кандзи...", max=total, immediate=True)
-    mw.app.processEvents()
-
-    for idx, note in enumerate(new_kanji_notes.values(), 1):
-        kanji_char = note[kanji_field]
-
-        rank = kanji_to_rank[kanji_char]
-        frequency = freqs[kanji_char]
-
-        for card in note.cards():
-            if card.type == 0:
-                note["Keyword"] = str(rank)
-                note["Frequency"] = str(frequency)
-                card.due = rank
-                mw.col.update_card(card)  # Сохраняем изменения карточки
-
-        mw.col.update_note(note)
-        mw.progress.update(label=f"Current kanji {idx}/{total}…", value=idx)
-        mw.app.processEvents()
-
-    mw.progress.finish()
-    return sorted_kanji
+        for nid, (note, kanji) in targets.items():
+            plan.add_note(note, {"Frequency": str(counts[kanji])}, kanji, groups[nid], ranks[kanji])
+        return plan, ranked
+    finally:
+        mw.progress.finish()
 
 
 def get_cards_by_tag(tag):
@@ -212,36 +351,107 @@ def _token_spans(annotated: AnnotatedText, tokens) -> list[tuple[int, int] | Non
     return spans
 
 
-def _analyze(sentence, mature_list, young_list, mecab):
+def _reading_key(token):
+    headword = token.headword
+    if not headword or token.word != headword or token.part_of_speech in (
+        PartOfSpeech.unknown, PartOfSpeech.symbol,
+    ):
+        return None
+    if is_kana_str(headword):
+        return True, to_katakana(headword), token.part_of_speech
+    reading = token.katakana_reading
+    if KANJI_PATTERN.search(headword) and reading and is_kana_str(reading):
+        return False, to_katakana(reading), token.part_of_speech
+    return None
+
+
+class _Vocabulary:
+    def __init__(self, mature_list, young_list, mecab):
+        self.exact = {}
+        self.readings = {}
+        words = {}
+        for entries, status in ((mature_list, "known"), (young_list, "learning")):
+            for entry in set(entries):
+                self.exact.setdefault(entry, status)
+                word = AnnotatedText(entry).plain.strip()
+                if word:
+                    words.setdefault(word, status)
+                    self.exact.setdefault(word, status)
+
+        for word, tokens in zip(words, mecab.translate_many(words), strict=True):
+            if len(tokens) == 1 and tokens[0].word == word:
+                key = _reading_key(tokens[0])
+                if key is not None:
+                    self.readings.setdefault(key, words[word])
+
+    def status(self, token):
+        exact = self.exact.get(token.headword)
+        if exact is not None:
+            return exact
+        key = _reading_key(token)
+        if key is None:
+            return None
+        is_kana, reading, pos = key
+        # Bridge kana and kanji spellings without merging kanji homophones.
+        return self.readings.get((not is_kana, reading, pos))
+
+
+def _token_ruby(token) -> list[tuple[int, int, str]] | None:
+    """Return reading ranges in the surface word, excluding okurigana."""
+    word, reading = token.word, token.katakana_reading
+    if not reading or not is_kana_str(reading) or not KANJI_PATTERN.search(word):
+        return None
+    if not re.fullmatch(r"[\u4e00-\u9fff々ぁ-ゖァ-ヺー]+", word):
+        return None
+    # format_output inserts a space before each annotated base, even inside a compound.
+    annotated = format_output(word, to_hiragana(reading))
+    ranges = []
+    offset = 0
+    for chunk in annotated.split():
+        base, bracket, tail = chunk.partition("[")
+        if bracket:
+            reading, close, kana = tail.partition("]")
+            if not base or not close or not reading or not is_kana_str(reading):
+                return None
+            ranges.append((offset, offset + len(base), reading))
+            base += kana
+        if not word.startswith(base, offset):
+            return None
+        offset += len(base)
+    if offset != len(word):
+        return None
+    return ranges
+
+
+def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
     """Tokenize (furigana-aware), classify and highlight in one pass."""
     annotated, tokens = _plain_tokens(sentence, mecab)
     spans = _token_spans(annotated, tokens)
 
     young_count = 0
     segments = []
+    generated = {}
     headwords = []
     unknown_headwords = set()
     for token, span in zip(tokens, spans):
         headword = token.headword
         headwords.append(headword)
 
-        if headword in mature_list:
-            status = "known"
-        elif headword in young_list:
+        status = vocabulary.status(token)
+        if status == "learning":
             young_count += 1
-            status = "learning"
-        elif token.part_of_speech is not PartOfSpeech.symbol and is_japanese(
+        elif status is None and token.part_of_speech is not PartOfSpeech.symbol and is_japanese(
             token.word
         ):
             unknown_headwords.add(headword)
             status = "unknown"
-        else:
-            status = None
 
         if status is not None and span is not None:
             segments.append((span[0], span[1], status))
+            if generate_furigana and (ruby := _token_ruby(token)):
+                generated[span] = ruby
 
-    formatted_sentence = annotated.render(segments)
+    formatted_sentence = annotated.render(segments, generated=generated)
 
     u_count = len(unknown_headwords)
 
@@ -267,11 +477,11 @@ def _analyze(sentence, mature_list, young_list, mecab):
         difficulty,
         formatted_sentence,
         ", ".join(headwords),
-        ", ".join(unknown_headwords),
+        ", ".join(sorted(unknown_headwords)),
     )
 
 
-def get_sentence_difficulty(sentence, mature_list, young_list, mecab):
+def get_sentence_difficulty(sentence, mature_list, young_list, mecab, *, generate_furigana=False):
     """
     Returns integer sentence difficulty based on a list of known words
     and a highlighted copy of the sentence.
@@ -279,10 +489,12 @@ def get_sentence_difficulty(sentence, mature_list, young_list, mecab):
     Furigana annotations (``word[reading]`` and ``<ruby>`` elements) are
     removed before tokenization, so readings never inflate the difficulty;
     the highlighted copy keeps the original markup and places each word's
-    reading inside the same morph-status span.
+    reading inside the same morph-status span. Enable generate_furigana to
+    add HTML ruby for unannotated tokens with a MeCab reading.
     """
+    vocabulary = _Vocabulary(mature_list, young_list, mecab)
     difficulty, formatted_sentence, _, _ = _analyze(
-        sentence, mature_list, young_list, mecab
+        sentence, vocabulary, mecab, generate_furigana=generate_furigana
     )
     return difficulty, formatted_sentence
 
@@ -300,98 +512,76 @@ def create_span(text, morph_status):
 
 def get_field_difficulties(deck, field, mature_list, young_list):
     mecab = mecab_controller.MecabController()
+    vocabulary = _Vocabulary(mature_list, young_list, mecab)
     values = get_field_values_from_deck(deck_name=deck, field_name=field)
     difficulties = []
     formatted_sentences = []
     for sentence in values:
-        difficuty, formatted_sentence = get_sentence_difficulty(
-            sentence, mature_list, young_list, mecab
-        )
-        difficulties.append(difficuty)
+        difficulty, formatted_sentence, _, _ = _analyze(sentence, vocabulary, mecab)
+        difficulties.append(difficulty)
         formatted_sentences.append(formatted_sentence)
     return difficulties, formatted_sentences
 
 
 def calculate_notes_difficulties(deck, field, mature_list, young_list):
-    col = mw.col
-    mature_list = set(mature_list)
-    young_list = set(young_list)
-    mecab = mecab_controller.MecabController()
+    plan = plan_sentences(deck, field, mature_list, young_list)
+    apply_plan(_collection(), "Difficulty based reorder", plan)
 
-    deck_id = col.decks.by_name(deck)["id"]
 
-    rows = col.db.all(
-        "SELECT id, nid, type, due FROM cards WHERE did = ?",
-        deck_id,
-    )
+def plan_sentences(deck, field, mature_list, young_list, *, generate_furigana=False):
+    col = _collection()
+    if not isinstance(generate_furigana, bool):
+        raise ValueError("generate_furigana must be true or false.")
+    if field in SENTENCE_OUTPUT_FIELDS:
+        raise ValueError(f"'{field}' is a generated field. Configure a different sentence field.")
 
-    groups = defaultdict(list)
+    rows = list(_deck_rows(col, deck))
+    plan = ReorderPlan(deck)
+    if not rows:
+        return plan
 
-    for cid, nid, card_type, due in rows:
-        groups[nid].append((cid, card_type, due))
+    groups = {row[1]: [] for row in rows}
+    for cid, nid, due in _new_cards(rows):
+        groups[nid].append((cid, due))
 
-    notes_to_update = []
-    cards_to_update = []
-    total = len(groups)
-
-    mw.progress.start(
-        label="Calculating difficulties...",
-        max=total,
-        immediate=True,
-    )
-
+    mw.progress.start(label="Calculating difficulties…", immediate=True)
     try:
-        for idx, (nid, cards) in enumerate(groups.items(), 1):
+        mecab = mecab_controller.MecabController()
+        vocabulary = _Vocabulary(mature_list, young_list, mecab)
+        for nid, eligible_cards in groups.items():
             note = col.get_note(nid)
-
+            if field not in note:
+                raise ValueError(f"Note {nid} is missing the field '{field}'")
             difficulty, formatted, headwords, unknowns = _analyze(
-                note[field], mature_list, young_list, mecab
+                note[field], vocabulary, mecab, generate_furigana=generate_furigana
             )
-
             fields = {
                 "Comment": str(difficulty),
                 "am-highlighted": formatted,
                 "am-all-morphs": headwords,
                 "am-unknown-morphs": unknowns,
             }
-
-            changed = False
-
-            for name, value in fields.items():
-                if note[name] != value:
-                    note[name] = value
-                    changed = True
-
-            if changed:
-                notes_to_update.append(note)
-
-            for cid, card_type, due in cards:
-                if card_type == 0 and due != difficulty:
-                    card = col.get_card(cid)
-                    card.due = difficulty
-                    cards_to_update.append(card)
-
-            if idx % 100 == 0 or idx == total:
-                mw.progress.update(value=idx)
-                mw.app.processEvents()
-
-        if notes_to_update:
-            col.update_notes(notes_to_update)
-
-        if cards_to_update:
-            col.update_cards(cards_to_update)
-
+            plan.add_note(note, fields, note[field], eligible_cards, difficulty)
+        return plan
     finally:
         mw.progress.finish()
 
 
-def get_young_words(deck_name, field_name):
-    if mw is None or mw.col is None:
-        return
+def _get_review_words(deck_name, field_name, interval_filter):
+    col = _collection()
+    review_ids = set(col.find_cards(f"is:review {interval_filter}"))
+    note_ids = dict.fromkeys(
+        nid for cid, nid, *_ in _deck_rows(col, deck_name) if cid in review_ids
+    )
+    words = []
+    for nid in note_ids:
+        note = col.get_note(nid)
+        words.append(note[field_name] if field_name in note else "")
+    return words
 
-    col = mw.col
-    young_ids = col.find_cards(f'deck:"{deck_name}" is:review prop:ivl<21')
-    return get_field_from_ids(young_ids, field_name)
+
+def get_young_words(deck_name, field_name):
+    return _get_review_words(deck_name, field_name, "prop:ivl<21")
 
 
 def get_tokens(sentence, mecab):
@@ -401,12 +591,7 @@ def get_tokens(sentence, mecab):
 
 
 def get_mature_words(deck_name, field_name):
-    if mw is None or mw.col is None:
-        return
-
-    col = mw.col
-    mature_ids = col.find_cards(f'deck:"{deck_name}" is:review prop:ivl>=21')
-    return get_field_from_ids(mature_ids, field_name)
+    return _get_review_words(deck_name, field_name, "prop:ivl>=21")
 
 
 def is_japanese(text):

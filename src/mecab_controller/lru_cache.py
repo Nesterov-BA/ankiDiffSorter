@@ -41,6 +41,8 @@ class LRUCache(Generic[K, V]):
                 self._cache.popitem(last=False)
 
     def setdefault(self, key: K, value: V) -> V:
-        value = self._cache.setdefault(key, value)
-        self._cache.move_to_end(key)
-        return value
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = value
+            return value

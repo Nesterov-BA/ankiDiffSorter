@@ -1,31 +1,12 @@
 """
-Integration tests for get_diff using the real bundled mecab.
+Integration tests for get_diff using the real MeCab controller.
 
-These are skipped automatically when the bundled mecab cannot run.
+These are skipped automatically when MeCab cannot run.
 """
 
 from __future__ import annotations
 
 import pytest
-
-mecab = pytest.importorskip("src.mecab_controller")
-
-
-def _make_mecab():
-    from src.mecab_controller import MecabController
-
-    return MecabController()
-
-
-@pytest.fixture(scope="module")
-def controller():
-    try:
-        mecab = _make_mecab()
-        mecab.translate("テスト")  # smoke test
-        return mecab
-    except Exception as exc:  # pragma: no cover - env dependent
-        pytest.skip(f"bundled mecab is not runnable here: {exc}")
-
 
 # ---------------------------------------------------------------------------
 # difficulty parity: the same sentence with and without furigana
@@ -75,17 +56,44 @@ def test_known_words_are_not_counted_unknown(controller):
     assert 'morph-status="known"' in fmt
     assert "犬[いぬ]" in fmt  # reading is kept inside the span
     assert fmt.count("unknown") == 2  # が and を
-    assert diff_bracket == 2_000_000
+    assert diff_bracket == 1_003
 
 
-def test_learning_words_add_1000(controller):
+def test_learning_word_and_length_penalties(controller):
     from src.get_diff import get_sentence_difficulty
 
     young = ["犬"]
     diff, fmt = get_sentence_difficulty("犬[いぬ]が走る。", [], young, controller)
-    # 犬 learning (+1000), が unknown (+1e6), 走る unknown (+1e6)
-    assert diff == 2_001_000
+    # Two distinct unknowns, one learning token, four total tokens.
+    assert diff == 1_012
     assert 'morph-status="learning"' in fmt
+
+
+@pytest.mark.parametrize(
+    "sentence,mature,young,expected,status",
+    [
+        ("すべて", ["全て"], [], 0, "known"),
+        ("りんご", ["林檎"], [], 0, "known"),
+        ("ネコ", ["猫"], [], 0, "known"),
+        ("全て", ["すべて"], [], 0, "known"),
+        ("すべて", [], ["<b>全[すべ]て</b>"], 10, "learning"),
+        ("すべて", ["全て"], ["すべて"], 10, "learning"),
+        ("箸", ["橋"], [], 100, "unknown"),
+        ("は", ["葉"], [], 100, "unknown"),
+    ],
+)
+def test_familiarity_across_kana_and_kanji(controller, sentence, mature, young, expected, status):
+    from src.get_diff import get_sentence_difficulty
+
+    assert get_sentence_difficulty(sentence, mature, young, controller) == (
+        expected, f'<span morph-status="{status}">{sentence}</span>'
+    )
+
+
+def test_mecab_batches_keep_expression_boundaries(controller):
+    expressions = ["全て", "拗ら", "", "猫\nが", "すべて"] * 53
+    expected = [controller.translate(expression) for expression in expressions]
+    assert list(controller.translate_many(expressions)) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +139,59 @@ def test_highlight_no_furigana_plain_text(controller):
     sentence = "今日 は いい 天気 です。"
     diff, fmt = get_sentence_difficulty(sentence, [], [], controller)
     assert "今日" in fmt and "天気" in fmt
-    assert diff == 5_000_000
+    assert diff == 15_003
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("昨日、林檎を食べた。", '<span morph-status="learning"><ruby>食<rt>た</rt></ruby>べ</span>'),
+    ("大人になった。", '<ruby>大人<rt>おとな</rt></ruby>'),
+    ("取り戻す", '<ruby>取<rt>と</rt></ruby>り<ruby>戻<rt>もど</rt></ruby>す'),
+    ("<b>犬</b>[sound:dog.mp3]", '<b><span morph-status="known"><ruby>犬<rt>いぬ</rt></ruby></span></b>[sound:dog.mp3]'),
+])
+def test_generated_furigana_preserves_text_and_score(controller, text, expected):
+    from src.furigana import strip_furigana
+    from src.get_diff import get_sentence_difficulty
+
+    args = (text, ["犬"], ["食べる"], controller)
+    original, plain = get_sentence_difficulty(*args)
+    score, highlighted = get_sentence_difficulty(*args, generate_furigana=True)
+    assert "<ruby>" not in plain
+    assert score == original
+    assert expected in highlighted
+    assert strip_furigana(highlighted) == strip_furigana(text)
+
+
+def test_generated_furigana_inside_formatted_adverb(controller):
+    from src.get_diff import get_sentence_difficulty
+
+    text = "～に何<b>度</b>か行ったことがある"
+    args = (["に", "行く", "こと", "が", "ある"], ["何度か"], controller)
+    score, html = get_sentence_difficulty(text, *args, generate_furigana=True)
+    plain_score, plain_html = get_sentence_difficulty(
+        "～に何度か行ったことがある", *args, generate_furigana=True
+    )
+    assert score == plain_score
+    assert '<span morph-status="learning"><ruby>何<b>度</b><rt>なんど</rt></ruby>か</span>' in html
+    assert html.replace("<b>度</b>", "度") == plain_html
+    assert '<span morph-status="known"><ruby>行<rt>い</rt></ruby>っ</span>' in html
+
+
+def test_generated_furigana_preserves_explicit_readings_and_kana(controller):
+    from src.get_diff import get_sentence_difficulty
+
+    text = "猫[にゃん]と<ruby>人<rt>じん</rt></ruby>を見た。 すべて"
+    _, html = get_sentence_difficulty(text, [], [], controller, generate_furigana=True)
+    assert "猫[にゃん]" in html and "<ruby>人<rt>じん</rt></ruby>" in html
+    assert "<ruby>見<rt>み</rt></ruby>" in html and html.count("<ruby>") == 2
+    assert " すべて" in html or ">すべて</span>" in html
+
+
+def test_unknown_readings_are_not_guessed():
+    from types import SimpleNamespace
+    from src.get_diff import _token_ruby
+
+    for word, reading in (("猫", None), ("犬", "*"), ("すべて", "スベテ"), ("猫<", "ネコ")):
+        assert _token_ruby(SimpleNamespace(word=word, katakana_reading=reading)) is None
 
 
 def test_furigana_from_reading_method_matches_plain_difficulty(controller):
@@ -213,3 +273,26 @@ def test_reading_output_with_spaces_matches_plain(controller):
     assert get_sentence_difficulty(plain, [], [], controller)[0] == get_sentence_difficulty(
         annotated, [], [], controller
     )[0]
+
+
+def test_controller_caches_are_bounded_and_isolated(monkeypatch):
+    from src.mecab_controller import MecabController
+
+    first = MecabController(mecab_cmd=["first"], cache_max_size=2)
+    second = MecabController(mecab_cmd=["second"], cache_max_size=2)
+    calls = []
+
+    def translate_first(expr):
+        calls.append(expr)
+        return (f"first: {expr}",)
+
+    monkeypatch.setattr(first, "_translate", translate_first)
+    monkeypatch.setattr(second, "_translate", lambda expr: (f"second: {expr}",))
+
+    assert first.translate("犬") == ("first: 犬",)
+    assert first.translate("猫") == ("first: 猫",)
+    assert first.translate("犬") == ("first: 犬",)
+    assert first.translate("魚") == ("first: 魚",)
+    assert first.translate("猫") == ("first: 猫",)
+    assert calls == ["犬", "猫", "魚", "猫"]
+    assert second.translate("犬") == ("second: 犬",)

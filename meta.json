@@ -1,1 +1,1 @@
-{"config": {"deck_name": "Mining", "sentence_field": "SentenceReading", "word_field": "Word"}}
+{"config": {"deck_name": "Mining", "word_field": "Word", "sentence_field": "Sentence", "generate_furigana": true, "kanji_deck": "Kanji", "kanji_field": "Kanji", "stories_enabled": true, "rtk_story_field": "", "koohii_story_field": ""}}

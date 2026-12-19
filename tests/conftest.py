@@ -1,11 +1,4 @@
-"""
-Shared pytest fixtures.
-
-These tests run without a real Anki installation: the modules under test only
-need the ``aqt`` package to exist (they import ``mw`` from it).  We provide a
-minimal stand-in so that ``src.get_diff`` can be imported, plus lightweight
-mocks of the collection objects used by ``calculate_notes_difficulties``.
-"""
+"""Headless fixtures for the core and its Anki collection integration."""
 
 from __future__ import annotations
 
@@ -16,40 +9,35 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-class _FakeAqt(types.ModuleType):
-    mw = None  # type: ignore[assignment]
-
-
-def _install_aqt_stub() -> None:
-    if "aqt" not in sys.modules:
-        stub = _FakeAqt("aqt")
-        stub.mw = None
-        sys.modules["aqt"] = stub
-    # always point the stub's mw at the most recent fake mw
-    sys.modules["aqt"].mw = getattr(sys.modules["aqt"], "mw", None)  # type: ignore[union-attr]
-
-
-_install_aqt_stub()
-
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+sys.modules.setdefault("aqt", types.SimpleNamespace(mw=None))
 
-@pytest.fixture()
-def fake_mw():
-    """Return a mock ``mw`` whose collection is backed by in-memory objects."""
-    from tests.fake_collection import FakeCollection, FakeMw
 
-    import src.get_diff as get_diff
+@pytest.fixture
+def collection(tmp_path, monkeypatch):
+    from anki.collection import Collection
+    from src import get_diff
+    from tests.fake_collection import FakeProgress
 
-    aqt = sys.modules["aqt"]
-    old_mw = aqt.mw
-    old_get_diff_mw = get_diff.mw
-    mw = FakeMw()
-    aqt.mw = mw
-    get_diff.mw = mw
-    yield mw
-    aqt.mw = old_mw
-    get_diff.mw = old_get_diff_mw
+    col = Collection(str(tmp_path / "test.anki2"))
+    window = types.SimpleNamespace(col=col, progress=FakeProgress())
+    monkeypatch.setattr(get_diff, "mw", window)
+    try:
+        yield col
+    finally:
+        col.close()
+
+
+@pytest.fixture(scope="module")
+def controller():
+    from src.mecab_controller import MecabController
+    from src.mecab_controller.basic_mecab_controller import MecabProcessError
+
+    try:
+        mecab = MecabController()
+        mecab.translate("テスト")
+    except MecabProcessError as error:
+        pytest.skip(f"MeCab cannot run: {error}")
+    return mecab

@@ -45,7 +45,8 @@ def get_bundled_executable(name: str) -> str:
     Used to provide 'mecab' on computers where it is not installed system-wide or can't be found.
     """
     path_to_exe = SUPPORT_DIR.joinpath(name + support_exe_suffix())
-    assert path_to_exe.is_file(), f"{path_to_exe} doesn't exist. Can't recover."
+    if not path_to_exe.is_file():
+        raise FileNotFoundError(f"MeCab executable not found. Expected a system installation or {path_to_exe}.")
     if not IS_WIN:
         os.chmod(path_to_exe, 0o755)
     return str(path_to_exe.resolve())

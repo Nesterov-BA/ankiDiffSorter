@@ -1,0 +1,88 @@
+# Difficulty and ordering algorithms
+
+The [implementation](src/get_diff.py) contains two heuristics for choosing what to introduce next. Sentence scores depend on a learner's mining deck. Kanji ranks prioritize relevance to that deck's vocabulary. Neither has a calibrated scale of linguistic difficulty.
+
+## Sentence and vocabulary cards
+
+The scored input is the configured **sentence** field. The word field supplies familiarity evidence from review cards. The familiarity index keeps stored word values for exact lookup and adds their trimmed plain forms with HTML and furigana removed. Missing source fields return empty strings. The menu builds a mature set from `is:review prop:ivl>=21` and a young set from `is:review prop:ivl<21`. The interval is in days. An exact headword in both sets is mature. The cutoff is hardcoded and the rationale for 21 days is undocumented. This is a proxy for familiarity, with no recall probability calculation or FSRS state access.
+
+`AnnotatedText` removes supported furigana and tags, drops sound/type placeholders, maps whitespace to spaces and maps fullwidth tilde to ASCII tilde. Bracketed readings require preceding text and kana-like contents. Closing inline formatting tags can separate the base from the opening bracket. In inputs such as `何<b>度</b>[なんど]か`, that reading now stays out of the token stream, which can change earlier scores for this markup. Ruby handling is based on patterns for base, `rt` and `rp`, rather than a general HTML parser. MeCab also strips the surrounding space and performs its own preprocessing. Tokens derive from its selected dictionary and [post-tokenization corrections](src/mecab_controller/replace_mistakes.py). Unknown dictionary nodes can fall back to their surface form as headword. Exact headword matches take priority, including an exact learning match over a mature reading match. As a fallback, the add-on matches a kana-only dictionary form with a kanji-containing dictionary form when both have the same katakana reading and part of speech. For example, a mature `全て` recognizes `すべて`. The add-on builds the fallback index once per scoring plan using batched MeCab calls on distinct vocabulary forms. Only entries analyzed as a single whole token contribute reading keys. The fallback uses dictionary forms because MeCab supplies an inflected token's surface reading.
+
+For each token, classify mature as **known**, otherwise young as **learning**. Otherwise it is **unknown** if POS is other than symbol and the surface includes a code point in U+3040–309F, U+30A0–30FF or U+4E00–9FAF. Other tokens receive no status. These checks are ordered, so a matching set entry takes precedence over script and POS. Particles and auxiliaries can count as unknown. Classification still affects the score if a token cannot be aligned to the original for highlighting.
+
+```text
+unknown_count = number of distinct unknown headwords
+young_count   = number of learning token occurrences
+token_count   = number of all emitted tokens
+
+base_difficulty(unknown_count) =
+      0                              if unknown_count = 0
+    100                              if unknown_count = 1
+  1,000                              if unknown_count = 2
+ 10,000 + 1,000 × unknown_count       if unknown_count >= 3
+
+difficulty = base_difficulty(unknown_count)
+           + 10 × young_count
+           + floor(0.5 × token_count)
+```
+
+All weights are fixed. The comments motivate the base as an i+1 heuristic, a smaller young-word penalty and a length penalty to separate longer texts. There is no documented fit, validation study or feature scaling. The jumps at 1, 2 and 3 unknowns dominate many short sentences. With enough tokens the additive penalties can override an adjacent unknown-count tier. Repeated unknowns affect length but are counted once in the base. Repeated learning tokens each add 10. Symbols and unclassified tokens contribute to length.
+
+On standard empty tokenization the score is zero. Missing sentence or output fields abort the current batch during preparation. MeCab failures propagate. Difficulty is saved in both `Comment` and eligible `due` positions. Equal scores produce the same due, without an add-on tie-breaker. `am-all-morphs` preserves token order and duplicates. `am-unknown-morphs` serializes distinct unknown headwords in Unicode order for reproducible output. One ruby element spanning several tokens is wrapped using the worst matched status (unknown > learning > known). That rule affects rendering only.
+
+When `generate_furigana` is enabled, [the renderer](src/get_diff.py) reuses the surface reading of each aligned, highlighted token in the same analysis pass. It converts katakana to hiragana, uses the [controller formatter](src/mecab_controller/format.py) to separate okurigana and [split compound readings](src/mecab_controller/compound_furigana.py), and emits HTML ruby in the existing status span. For example, `取り戻す` gives `<ruby>取<rt>と</rt></ruby>り<ruby>戻<rt>もど</rt></ruby>す`. No second sentence tokenization is needed.
+
+[AnnotatedText](src/furigana.py) maps each reading's start and end from the token's plain text to the original HTML. It preserves existing ruby and bracket readings, including a reading after a formatted kanji compound. The renderer combines the original inline tags, status spans and reading ranges in source order. When a style crosses a new boundary it closes and reopens the style to keep the tags nested. For example, `何<b>度か</b>` becomes `<ruby>何<b>度</b><rt>なんど</rt></ruby><b>か</b>`. A token containing a media placeholder or a structural tag such as `<br>` is left without generated ruby. Generation skips kana-only tokens, unsupported scripts and tokens without a usable reading. Reading selection and compound boundaries are dictionary-dependent heuristics. The generated HTML never feeds the scoring formula or vocabulary index.
+
+Verified examples with system MeCab 0.996, system IPADIC and the bundled user dictionary.
+
+| Input | Mature / young evidence | Calculation |
+| --- | --- | --- |
+| `犬[いぬ]` | Neither | One unknown, one token. 100 + 0 + 0 = **100**. |
+| `犬[いぬ]` | Young `犬` | Zero unknowns, one learning token. 0 + 10 + 0 = **10**. |
+| `犬[いぬ]` | Mature `犬` | No penalties. **0**. |
+| `犬 犬` | Neither | One distinct unknown, two tokens. 100 + 0 + 1 = **101**. |
+| `犬[いぬ]と<ruby>猫<rt>ねこ</rt></ruby>が走る。` | Mature `犬`, young `猫` | Unknowns `と`, `が`, `走る`. Six tokens including punctuation. 13,000 + 10 + 3 = **13,013**. |
+
+## Kanji cards
+
+`sort_kanji_deck_by_mining_freq` extracts unique characters in U+4E00–9FAF from the selected target notes' configured fields. `count_kanji` counts target characters in a stream of source word-field values. Each word-field string is counted once per distinct source **note** with a card in the configured deck tree. Filtered cards are excluded. Character multiplicity is retained. HTML, furigana, alternative spellings and repetitions in those fields are counted as written. CJK extensions and the iteration mark `々` are outside the target regex.
+
+```text
+frequency(kanji) = sum over distinct source notes of occurrences(kanji, raw_word_field)
+sort_key(kanji)  = (−frequency(kanji), Unicode code point of kanji)
+rank(kanji)      = one-based index in ascending sort_key order
+```
+
+The feature is an unnormalized count with unit weight. It measures deck exposure, with biases from note selection and duplicate notes. There is no documented evidence that frequency estimates effort to learn a kanji. Missing word fields give zero contribution. Unseen kanji get frequency zero and fall after positive counts. Ties are resolved by code point, including zero-frequency ties. An empty target produces an early return. A missing input or output field, or a target input other than one bare kanji, fails before writes.
+
+For source notes `日本` (two sibling cards), `日本語` and `本棚`, targets `本`, `日`, `語`, `犬` get counts 3, 2, 1, 0 and ranks 1–4 in that order. With source `日本` alone, `日` and `本` both count one, and `日` ranks first because U+65E5 precedes U+672C.
+
+The same command looks up [kanji stories](DATASETS.md#kanji-stories) by the configured kanji field. Story availability and text have no effect on counts, ranks or sentence scores.
+
+## Feature audit
+
+| Scope | Feature | Implementation |
+| --- | --- | --- |
+| Kanji | Frequency | Raw character count within distinct source notes |
+| Kanji | Stroke count, JLPT, school grade | Unused |
+| Kanji | Reading count and difficulty, radicals and components | Unused |
+| Kanji | Dependence on previously known kanji | Unused. Only target-card newness affects selection. |
+| Word | Frequency and JLPT | Unused for sentence scoring |
+| Word | Word length and constituent-kanji difficulty | Unused. Sentence length contributes in tokens. |
+| Word | Irregular readings and number of meanings | Unused as score features |
+| Word | Morphological complexity | Unused as a feature. Segmentation, dictionary headwords and correction rules affect token counts and familiarity. |
+| Word | Share of known kanji | Unused. Familiarity is based on whole headwords. |
+| Word | Kana/kanji orthography | Affects segmentation, exact matches, kana/kanji reading matches and Japanese-script detection. No independent orthography weight. |
+
+Exact headwords can conflate senses. A kana spelling can still be ambiguous, such as `はし`, which can represent `橋` or `箸`. The fallback requires one kana spelling and one kanji spelling, so `橋` and `箸` cannot match each other by reading. Bracket and ruby readings are removed from analysis. The index uses MeCab readings and parts of speech. Dictionary segmentation and script ranges can miss newer vocabulary, names, halfwidth kana or extended ideographs. Empty or sparse familiarity sets amplify the unknown-word penalties.
+
+## Cost
+
+Let `deck_cards` count eligible-to-read deck-tree rows, `review_hits` count review search results, and `sentence_notes` count distinct deck notes. Sentence collection work is linear in those counts at the Python level, excluding Anki query costs and native analysis. It deduplicates review evidence by note within each interval band, groups all rows in memory and buffers changed objects and generated field strings until save. Headword set lookups are expected constant time after hashing. Token classification and output assembly are linear in token/character volume apart from alignment and rendering. With `text_chars` input characters, repeated suffix slicing in furigana scanning can cost O(text_chars²). Sequential token search can rescan suffixes on alignment failures. Rendering sorts the segments and can scan and re-sort up to `token_count` segments for each ruby group. For `events` opening and closing boundaries and maximum formatting depth `depth`, merging formatting takes O(events log events + events × depth) time plus output copying. Per-note working memory is linear in text, token and rendered output volume. There is also [bounded controller-local token-cache memory](ARCHITECTURE.md#scheduling-and-storage). Native segmentation and subprocess launch costs are additional and dictionary-dependent.
+
+For kanji, with `source_chars` total source field characters and `target_kanji_count` unique target characters, counting and rank construction cost O(source_chars + target_kanji_count log target_kanji_count), plus target extraction and card/note loads and writes. Memory includes distinct source note IDs, target objects, pending writes and O(target_kanji_count) count and rank data. Source field values are streamed and only relevant characters are counted.
+
+## Proposed improvements and hypotheses
+
+Decide how to break equal sentence scores without changing the score formula. Compare the implemented [per-note frequency count](REQUIREMENTS.md#owner-decisions-for-the-next-implementation) against the historical per-card baseline. Keep the existing difficulty formula and weights while evaluating candidate changes offline. Preserve comparable fixtures when changing token handling or weights. A research hypothesis is that graded familiarity, token identity including reading/sense, or known-component coverage better predicts introduction success. Another is that local frequency and structural difficulty improve different outcomes. Test these against baseline ranks on consented or synthetic data, with a predeclared outcome and held-out examples. See [Roadmap](ROADMAP.md) for priorities. No additional data source is implied.

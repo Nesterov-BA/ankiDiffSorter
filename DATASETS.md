@@ -1,0 +1,34 @@
+# Linguistic data and provenance
+
+| Input | Format and selection | Role |
+| --- | --- | --- |
+| Mining deck | Anki note field strings resolved from cards. Review searches supply interval evidence, and distinct source notes in the configured deck tree supply counts. | Local familiarity and character frequency. Vocabulary coverage follows the user's selection and deliberate or accidental duplicate notes. |
+| [Bundled system dictionary](src/mecab_controller/support/) | Compiled MeCab IPADIC files `sys.dic`, `unk.dic`, `char.bin`, `matrix.bin`, with `dicrc`. | Morphological segmentation, lemma, POS and reading data. |
+| [Bundled user dictionary](src/mecab_controller/support/user_dic.dic) | Compiled `user_dic.dic` passed explicitly using `--userdic`. Bundled notice names EDICT as its source. | Additional lexical entries for MeCab. |
+| Optional system dictionaries | [Finder](src/mecab_controller/basic_mecab_controller.py) checks for MeCab IPADIC NEologd directories first, then IPADIC directories, under fixed Linux and Homebrew paths. First existing directory wins. Otherwise it uses the bundled support directory. | Can change tokenization and score across machines. The bundled user dictionary is still passed, which may cause a compatibility error for some combinations. |
+
+The default command independently resolves MeCab via `PATH`, common executable directories, then a platform-specific bundled binary. It passes the selected dictionary directory and bundled `mecabrc`. The [support directory](src/mecab_controller/support/) also contains `kanwadict` and `itaijidict`. The scoring code specifies no lookup against either file. There is no separately curated kanji database, JLPT list or external frequency corpus in the scoring paths.
+
+## Kanji stories
+
+The owner supplied [stories.csv](stories.csv) for **Sort kanji**. The [builder](scripts/build_addon.py) includes it at the archive root. The [reader](src/stories.py) uses UTF-8 with optional BOM, semicolon delimiters and literal quotation marks. There is no header. Column 1 is the kanji, 2 the keyword, 3 the RTK story, 4 a primitive note and 5 onward the Koohii stories in source order. The lookup takes column 3 and the first nonblank cell from column 5 onward, including its attribution. The inline renderer supports the export's `**bold**`, `_italic_`, escaped plus and minus signs, and Markdown links. It emits `strong`, `em`, `br` and HTTP(S) anchors, removes the extra brackets around author links and keeps only the label for relative or application-specific links. It escapes source HTML and link attributes. No external link is fetched during sorting. Other Markdown syntax can remain literal.
+
+Earlier versions escaped the source as HTML text with quotes unchanged and converted line feeds to `<br>`. For a nonempty field, the sorter requires exact equality with that representation of the current CSV entry before offering a formatting update. The add-on stores no provenance marker. An identical manual copy is indistinguishable from an earlier import, and even a small edit or changed source prevents conversion.
+
+The supplied snapshot has 2,991 unique kanji, 2,182 nonempty RTK stories and 2,991 entries with a Koohii story. Its SHA-256 is `018d54648371a7597eb33ccc4e3ec295ee1730cf4d01d2e6021c76e7a5ff1791`. The table provides no explicit edition, export date or redistribution license. Verify permission before publishing the story data. To update the local copy, replace the CSV in the same format, check key uniqueness and coverage, rebuild the archive and run the installed smoke test. The reader skips rows with fewer than three columns or a key other than one character. For duplicate keys the last row wins.
+
+## Versions and coverage
+
+The vendored tree entered Git in `4024274`. Its Git revision identifies the checked-in assets. There is no recorded upstream dictionary release, EDICT snapshot date, build manifest or source-to-binary recipe. For this checkout, `mecab -D` with the bundled dictionaries reported dictionary format version 102, UTF-8, and sizes 392,126 (system) and 136,905 (user). These are binary metadata and entry counts. The bundled Linux executable reports 0.98 and the system executable used in the audit reports 0.996. The project keeps Linux x86-64, macOS x86-64/arm64 and Windows x86 compiled artifacts in the source tree. The add-on archive includes these tracked platform binaries and libraries, alongside the dictionary and license files. Only Linux x86-64 execution has been verified here.
+
+Coverage of lexical senses, inflections, slang, names, loanwords and alternative spellings has no benchmark in the repo. MeCab segmentation and bundled corrections determine what identities the scorer sees. Where tokenization disagrees with a raw word field, exact matching can inflate unfamiliarity. There is no add-on arbitration between entries in system and user dictionaries. MeCab resolves its own analysis and the wrapper then applies local corrections. The Python scorer prefers mature evidence if the same headword appears in both familiarity sets. [Algorithms](ALGORITHMS.md) details Unicode ranges, normalization and duplicate counting.
+
+## Distribution notices
+
+The [support notice](src/mecab_controller/support/LICENSE) labels MeCab GPL, IPADIC subject to its [bundled license](src/mecab_controller/support/LICENSE.MECAB-IPADIC), and the EDICT-derived user dictionary CC Attribution-ShareAlike 3.0. The notice spells the artifact `userdic.dic`. The shipped filename is `user_dic.dic`. The IPADIC license contains NAIST and ICOT notices, including preservation of copyright/disclaimer terms for redistribution. The [vendored wrapper](src/mecab_controller/LICENSE) carries AGPL terms. The root has no separate project license file. Preserve these files and attributions. Confirm provenance, source distribution and attribution details with the owner before changing any redistribution.
+
+## Reproducing and updating data
+
+Current reproducibility consists of using the tracked binary assets at a known Git revision and recording the actual executable and dictionaries selected on the host. There is no automated dictionary download, conversion or update procedure. To reproduce an audit, record OS, architecture, executable path/version, selected dictionary paths, `mecab -D` metadata and file checksums. Compare golden token sequences using synthetic input. Keep any personal deck data private and out of shared artifacts.
+
+For a future approved refresh, identify the upstream revision, source files, exact build commands and license notices, pin and checksum outputs, test representative segmentation and unknown-token behavior, and verify both source and packaged executables with the selected dictionaries. Report coverage changes against fixed fixtures. Adding a new data source requires separate approval.

@@ -4,10 +4,11 @@ import dataclasses
 import io
 import re
 from collections.abc import Iterable, Sequence
+from itertools import batched
 from typing import Optional
 
 try:
-    from .basic_mecab_controller import BasicMecabController
+    from .basic_mecab_controller import BasicMecabController, MecabProcessError
     from .basic_types import (
         COMPONENTS,
         Inflection,
@@ -20,7 +21,7 @@ try:
     from .lru_cache import LRUCache
     from .replace_mistakes import replace_mistakes
 except ImportError:
-    from basic_mecab_controller import BasicMecabController
+    from basic_mecab_controller import BasicMecabController, MecabProcessError
     from basic_types import (
         COMPONENTS,
         Inflection,
@@ -56,7 +57,7 @@ class MecabController:
     ]
     _mecab: BasicMecabController
     _verbose: bool
-    _cache: LRUCache[str, Sequence[MecabParsedToken]] = LRUCache()
+    _cache: LRUCache[str, Sequence[MecabParsedToken]]
 
     def __init__(
         self,
@@ -70,7 +71,7 @@ class MecabController:
             mecab_args=(mecab_args or self._mecab_args),
             verbose=verbose,
         )
-        self._cache.set_capacity(cache_max_size)
+        self._cache = LRUCache(cache_max_size)
         self._verbose = verbose
 
     def translate(self, expr: str) -> Sequence[MecabParsedToken]:
@@ -80,15 +81,27 @@ class MecabController:
             return self._cache.setdefault(expr, tuple(self._translate(expr)))
 
     def _translate(self, expr: str) -> Iterable[MecabParsedToken]:
-        """Analyzes expr with mecab. Fixes mecab's mistakes. Returns a parsed token for each word in expr."""
-        for token in replace_mistakes(self._analyze(expr)):
+        return self._parse(self._mecab.run(escape_text(expr)))
+
+    def translate_many(self, expressions: Iterable[str]) -> Iterable[Sequence[MecabParsedToken]]:
+        """Analyze independent expressions in batches, preserving input order."""
+        for batch in batched(expressions, 256):
+            output = self._mecab.run("\n".join(map(escape_text, batch)))
+            sections = output.split(Separators.footer)
+            if len(sections) != len(batch) + 1 or sections[-1]:
+                raise MecabProcessError("MeCab returned an unexpected number of analyses.")
+            for section in sections[:-1]:
+                yield tuple(self._parse(section))
+
+    def _parse(self, output: str) -> Iterable[MecabParsedToken]:
+        for token in replace_mistakes(self._parse_tokens(output)):
             if self._verbose:
                 print(*dataclasses.astuple(token), sep="\t")
             yield token
 
-    def _analyze(self, expr: str) -> Iterable[MecabParsedToken]:
-        """Analyzes expr with mecab. Returns a parsed token for each word in expr."""
-        for section in self._mecab.run(escape_text(expr)).split(Separators.node):
+    def _parse_tokens(self, output: str) -> Iterable[MecabParsedToken]:
+        """Parse the nodes of one expression."""
+        for section in output.split(Separators.node):
             if not section:
                 # ignore empty sections (can be at the end of a node)
                 continue

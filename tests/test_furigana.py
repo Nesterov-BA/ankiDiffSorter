@@ -168,6 +168,89 @@ def test_render_no_furigana_returns_markup_skeleton():
     assert "学校" in rendered
 
 
+@pytest.mark.parametrize("source,expected", [
+    ("<b>何</b>度か", "<ruby><b>何</b>度<rt>なんど</rt></ruby>か"),
+    ("何<b>度</b>か", "<ruby>何<b>度</b><rt>なんど</rt></ruby>か"),
+    ("何度<i>か</i>", "<ruby>何度<rt>なんど</rt></ruby><i>か</i>"),
+    ('何<span style="color:red"><strong>度</strong></span>か',
+     '<ruby>何<span style="color:red"><strong>度</strong></span><rt>なんど</rt></ruby>か'),
+    ("何<u>度か</u>", "<ruby>何<u>度</u><rt>なんど</rt></ruby><u>か</u>"),
+])
+def test_formatted_reading_boundaries(source, expected):
+    html = AnnotatedText(source).render(
+        [(0, 3, "learning")], generated={(0, 3): [(0, 2, "なんど")]}
+    )
+    assert html == f'<span morph-status="learning">{expected}</span>'
+    assert strip_furigana(html) == "何度か"
+
+
+def test_style_spanning_two_tokens_does_not_cross_highlights():
+    text = AnnotatedText("何<b>度か行</b>っ")
+    segments = [(0, 3, "learning"), (3, 5, "known")]
+    readings = {(0, 3): [(0, 2, "なんど")], (3, 5): [(0, 1, "い")]}
+    assert text.render(segments, generated=readings) == (
+        '<span morph-status="learning"><ruby>何<b>度</b><rt>なんど</rt></ruby><b>か</b></span>'
+        '<span morph-status="known"><b><ruby>行<rt>い</rt></ruby></b>っ</span>'
+    )
+    assert text.render(segments) == (
+        '<span morph-status="learning">何<b>度か</b></span>'
+        '<span morph-status="known"><b>行</b>っ</span>'
+    )
+
+
+def test_compound_readings_use_separate_formatted_bases():
+    text = AnnotatedText("取り<b>戻</b>す")
+    assert text.render([(0, 4, "known")], generated={(0, 4): [(0, 1, "と"), (2, 3, "もど")]}) == (
+        '<span morph-status="known"><ruby>取<rt>と</rt></ruby>り'
+        '<b><ruby>戻<rt>もど</rt></ruby></b>す</span>'
+    )
+
+
+@pytest.mark.parametrize("source", [
+    "何<b>度</b>[なんど]か",
+    "<ruby>何<b>度</b><rt>なんど</rt></ruby>か",
+    "何[sound:test.mp3]度か",
+    "何<br>度か",
+])
+def test_reading_does_not_overwrite_annotations_or_span_media(source):
+    text = AnnotatedText(source)
+    assert text.plain == "何度か"
+    html = text.render([(0, 3, "known")], generated={(0, 3): [(0, 2, "なんど")]})
+    assert html == f'<span morph-status="known">{source}</span>'
+
+
+def test_formatted_bracket_reading_covers_multiple_tokens():
+    text = AnnotatedText("東京<b>大学</b>[とうきょうだいがく]")
+    assert text.plain == "東京大学"
+    html = text.render(
+        [(0, 2, "known"), (2, 4, "learning")],
+        generated={(0, 2): [(0, 2, "とうきょう")], (2, 4): [(0, 2, "だいがく")]},
+    )
+    assert "<ruby>" not in html and html.count("[とうきょうだいがく]") == 1
+
+
+def test_nested_styles_keep_their_text_across_all_reading_boundaries():
+    from itertools import combinations
+    from xml.etree import ElementTree
+
+    text = "に何度か行った"
+    segments = [(0, 1, "known"), (1, 4, "learning"), (4, 6, "known"), (6, 7, "unknown")]
+    generated = {(1, 4): [(0, 2, "なんど")], (4, 6): [(0, 1, "い")]}
+    for start, end in combinations(range(len(text) + 1), 2):
+        for i, j in combinations(range(start, end + 1), 2):
+            source = (f"{text[:start]}<b>{text[start:i]}<i>{text[i:j]}</i>"
+                      f"{text[j:end]}</b>{text[end:]}")
+            html = AnnotatedText(source).render(segments, generated=generated)
+            root = ElementTree.fromstring(f"<root>{html}</root>")
+            assert [rt.text for rt in root.iter("rt")] == ["なんど", "い"]
+            assert [span.get("morph-status") for span in root.iter("span")] == [s[2] for s in segments]
+            for rt in root.iter("rt"):
+                rt.text = ""
+            assert "".join(root.itertext()) == text
+            for tag, part in (("b", text[start:end]), ("i", text[i:j])):
+                assert "".join("".join(el.itertext()) for el in root.iter(tag)) == part
+
+
 def test_render_unknown_style():
     # sanity: statuses known/learning/unknown all render the span attr
     annotated = AnnotatedText("犬が走る")

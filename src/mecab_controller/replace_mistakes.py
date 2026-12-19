@@ -52,12 +52,12 @@ def replace_mistake(token: MecabParsedToken, context: Sequence[WrappedToken], po
             headword="する",
             part_of_speech=PartOfSpeech.verb,
         )
-    elif token.headword == "打付ける":
+    elif token.headword == "打付ける" and token.katakana_reading:
         yield dataclasses.replace(
             token,
             katakana_reading=token.katakana_reading.replace("ウチツケ", "ブツケ"),
         )
-    elif token.word == "拗ら" and token.headword == "拗る" and take_headword(context, pos + 1).startswith("せ"):
+    elif token.word == "拗ら" and token.headword == "拗る" and (take_headword(context, pos + 1) or "").startswith("せ"):
         yield dataclasses.replace(
             token,
             headword="拗らせる",

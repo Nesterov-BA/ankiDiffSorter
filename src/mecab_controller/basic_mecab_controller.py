@@ -148,13 +148,6 @@ def start_mecab_process(command: list[str]) -> subprocess.Popen[str]:
 class BasicMecabController:
     """Run the bundled MeCab executable with AJT's configured dictionaries."""
 
-    _mecab_cmd: list[str] = [
-        find_executable("mecab"),
-        f"--dicdir={find_best_dic_dir()}",
-        f"--rcfile={MECAB_RC_PATH}",
-        f"--userdic={SUPPORT_DIR.joinpath('user_dic.dic')}",
-        f"--input-buffer-size={INPUT_BUFFER_SIZE}",
-    ]
     _mecab_args: list[str] = []
     _verbose: bool
 
@@ -166,9 +159,21 @@ class BasicMecabController:
     ) -> None:
         """Initialize MeCab with optional command overrides for standalone use and tests."""
         super().__init__()
-        check_mecab_rc()
+        try:
+            if not mecab_cmd:
+                executable = find_executable("mecab")
+                mecab_cmd = [
+                    executable,
+                    f"--dicdir={find_best_dic_dir()}",
+                    f"--rcfile={MECAB_RC_PATH}",
+                    f"--userdic={SUPPORT_DIR / 'user_dic.dic'}",
+                    f"--input-buffer-size={INPUT_BUFFER_SIZE}",
+                ]
+            check_mecab_rc()
+        except OSError as error:
+            raise MecabProcessError(f"Unable to configure MeCab: {error}") from error
         self._verbose = verbose
-        self._mecab_cmd = normalize_for_platform((mecab_cmd or self._mecab_cmd) + (mecab_args or self._mecab_args))
+        self._mecab_cmd = normalize_for_platform(mecab_cmd + (mecab_args or self._mecab_args))
         if self._verbose:
             print("mecab cmd:", self._mecab_cmd)
 

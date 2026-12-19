@@ -1,0 +1,45 @@
+# Testing strategy
+
+## Current checks
+
+Run `python -m pytest tests` from the root with a provisioned Python environment. [pytest.ini](tests/pytest.ini) uses importlib mode and a test-local root. The [fixture](tests/conftest.py) supplies a minimal `aqt` stub. The repository root is an add-on package with desktop imports, so use the explicit `tests` path rather than bare root discovery.
+
+| Suite | Coverage and result |
+| --- | --- |
+| [test_furigana.py](tests/test_furigana.py) | 59 passed. Kana detection, annotation stripping, sound/type placeholders, whitespace and highlighting alignment including atomic ruby and markup round-trips. |
+| [test_get_diff_mecab.py](tests/test_get_diff_mecab.py) | 36 passed. Real MeCab parity, optional ruby generation, okurigana, compound and missing readings, highlighting and order examples, plus an isolated controller-cache regression. |
+| [test_stories.py](tests/test_stories.py) | 7 passed. The packaged 足 example, nested emphasis, HTML escaping, link handling and incomplete markup. |
+| [test_integration.py](tests/test_integration.py) | 28 passed. Real Anki backend in temporary databases, including parent/child scopes, note counting, filtered and ineligible cards, missing MeCab, malformed input, grouped undo and retry behavior. |
+
+**130 tests passed** with Linux, CPython 3.13.5, pytest 9.1.1 and Anki 26.8.1, with separate runs using system MeCab 0.996 and bundled MeCab 0.98. Pytest was provisioned under `/tmp` and run with that directory on `PYTHONPATH`, bytecode writes disabled and `-p no:cacheprovider`. The current integration tests create synthetic revlog rows with Anki and verify sentence reordering with FSRS enabled and disabled. The formatted `何<b>度</b>か` regression compares the score and highlighted output with the plain sentence. A separate loop checks 210 nested bold and italic ranges for balanced tags, correct readings, preserved styling and unchanged status spans. A collection test enables furigana after sorting a plain sentence, verifies that only `am-highlighted` changes, checks the rendered card answer, repeats the operation and restores the original fields with Undo. A failure injected between note and card saves verifies restoration and suppression of the incomplete Redo entry. The suite also verifies rollback when template conditions would produce a new card and checks the scheduler’s kanji queue with lowest-position gathering and gather-order sorting. Story tests cover source column selection, HTML escaping, both combinations of a single populated field, a note type with only `KoohiStory2`, all [supported aliases](README.md#kanji-stories), duplicate alias priority, custom and mixed automatic mappings, input collisions, disabled import with no CSV access, exact legacy conversion, rendered card answer HTML, preservation of edited text, missing entries, repeated runs, shared undo and review-only decks. The original six failures on Git `4975cdf` came from obsolete scoring assertions and a test double missing `db.all`. [test.py](test.py) is an exploratory desktop-context script.
+
+An ad hoc `python -m mypy --cache-dir /tmp/ankidiffsorter-mypy-audit __init__.py src tests` still fails on fallback imports and duplicate module discovery. There is no repository type-check configuration or CI lint gate. CI runs the headless suite, builds the archive, checks ZIP integrity and executes the packaged Linux MeCab against its extracted dictionaries.
+
+On Linux with the project desktop environment, Xvfb and xauth installed, run `python scripts/build_addon.py`, followed by `timeout 50s xvfb-run -a python tests/desktop_smoke.py dist/ankiDiffSorter.ankiaddon`. The [smoke test](tests/desktop_smoke.py) creates a disposable profile with its own single-instance key, installs the ZIP through Anki, and loads it with the add-on manager. It opens the settings dialog through the Tools submenu and the add-on manager callback, checks validation, cancel, save and preservation of other config keys, runs both sort actions using the saved mappings, verifies generated ruby for `全て` and `何<b>度</b>か` with an unchanged sentence input, checks automatic field hints and deck changes, rejects duplicate destinations, toggles story filling off and back on across dialog sessions, verifies a new RTK story and a legacy Koohii conversion in custom fields while preserving the original aliases, cancels and verifies the undo state, simulates a stale position, then applies the fresh preview, checks an empty repeat preview, Edit → Undo and persisted due positions, and dismisses a real validation dialog after supplying an invalid field mapping. System MeCab discovery is suppressed in the sentence case to exercise the installed fallback. Verified locally on Linux x86-64 with Anki 26.8.1. macOS and Windows execution, restart after installation and other Anki versions remain unverified.
+
+## Coverage to extend
+
+| Layer | Contents |
+| --- | --- |
+| Pure unit | Use deterministic token stubs. Test all unknown-count branches, token-length flooring, repeated learning/unknown terms, overlapping maturity sets, POS/script filtering, empty tokens and unmatched spans. Pin the 20/21-day boundary in collection-facing tests. Test raw character multiplicity, zero counts, ties, Unicode range boundaries and annotation handling. Verify configured weights and invalid ranges if settings are introduced. |
+| Linguistic regression | Use golden token sequences pinned to recorded MeCab artifacts. Compare inflected sentences, kana/kanji spellings such as `りんご` and `林檎`, irregular readings such as `今日[きょう]` and `大人[おとな]`, and homonyms with different readings or senses such as `生`. Verify the kana/kanji reading fallback, exact-match priority, and rejection of homophones with different kanji or parts of speech. Cover particles, symbols, kana-only words, varied HTML, alternative forms and unknown dictionary nodes. |
+| Collection integration | Extend the real-backend fixtures with quoted names, more note types including cloze, and additional mixed or missing-field schemas. Retain narrow fault injection for backend failures. |
+| Desktop end-to-end | Install a clean archive in an isolated profile. Verify both tools actions, default and custom config, success and error feedback, progress cleanup, visible template fields, study sequence under position-based options, and expected behavior under other sort/gather settings. Test the shipped artifact with and without system MeCab. |
+
+## Collection invariants and recovery
+
+For each supported backend version, populate synthetic history and test with FSRS enabled and disabled. Snapshot relevant card fields (`due`, `odue`, `did`, `odid`, type, queue, interval, factor, reps, lapses, learning steps and FSRS memory state), note fields, revlog and deck configuration. Reopen the collection after applying and compare. Allow only intended new positions, approved note fields and normal backend bookkeeping. Verify that held-out cards remain unchanged and that scheduler-visible order follows the supported deck configuration.
+
+Run twice on the same fixture and assert no redundant writes after the first apply. Vary card insertion order, hash seed and ties while holding the intended input fixed. Test target membership changes between planning and apply. Inject failure before writes and between note/card writes. Test recovery when Anki itself reports an undo or merge error, in addition to the already tested failure between saves. Undo and redo should restore and reapply the exact position and field snapshot. Exercise an interrupted action and a profile switch with synthetic collections only.
+
+## Performance and regression gates
+
+The following baseline predates the preview. Desktop Apply now computes the plan a second time for validation. A first headless benchmark used a fresh temporary collection per size, split equally between one-card mining and kanji notes in child decks. Each mining note used one of six short sentences. This favors token-cache reuse and measures neither worst-case text processing nor GUI responsiveness. Timing begins after fixture creation and excludes the preceding review-word retrieval. Peak process RSS includes fixture construction and both actions. A repeat reruns the same action on the same collection with a new controller.
+
+| Total cards | Sentence first / repeat (s) | Kanji first / repeat (s) | Process peak RSS (MiB) |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.100 / 0.056 | 0.054 / 0.023 | 68 |
+| 10,000 | 0.345 / 0.147 | 0.271 / 0.133 | 97 |
+| 100,000 | 3.634 / 1.389 | 2.941 / 1.360 | 393 |
+
+The repeat runs wrote zero notes and zero cards. The benchmark used x86-64 Linux on an AMD Ryzen 7 PRO 6850U, Anki 26.8.1, CPython 3.13.5, system MeCab 0.996 with system IPADIC and the bundled user dictionary. Future runs should vary sibling density, note length, review/new ratio, number of unique sentences, annotations and candidate kanji. Measure native process and database call counts, run dispersion and GUI responsiveness. Agree on budgets before assigning performance thresholds.

@@ -15,9 +15,9 @@ The add-on needs two different views of the same note text:
    whitespace-sensitive).  This is the text that should be fed to mecab so
    readings are not counted as extra unknown words and markup never reaches
    mecab.
-2. highlighted HTML -- the *original* sentence (markup preserved 1:1) with
-   ``<span morph-status="...">`` inserted around each word, keeping the
-   word's reading inside the same span.
+2. highlighted HTML -- the original text with a status span around each
+   word, keeping its reading and inline styling together. A style crossing
+   a new boundary may close and reopen to keep the markup nested.
 
 This module deliberately does not depend on anki or mecab_controller.
 """
@@ -25,6 +25,7 @@ This module deliberately does not depend on anki or mecab_controller.
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 # Hiragana + katakana ranges used to decide whether text inside [] is a reading.
 _HIRAGANA = "\u3040-\u309F"
@@ -32,6 +33,13 @@ _KATAKANA = "\u30A0-\u30FF"
 _KANA_ONLY_RE = re.compile(rf"^[{_HIRAGANA}{_KATAKANA}ー・]+$")
 
 _ANY_TAG_RE = re.compile(r"<[^<>]*>")
+_INLINE_NAMES = r"b|strong|i|em|u|s|strike|mark|small|big|sub|sup|span|font|a"
+_INLINE_TAG_RE = re.compile(
+    rf"<(/?)({_INLINE_NAMES})(?:\s[^<>]*)?>",
+    re.IGNORECASE,
+)
+_INLINE_ENDS_RE = re.compile(rf"(?:</(?:{_INLINE_NAMES})\s*>)*", re.IGNORECASE)
+_KANJI = re.compile(r"[\u4e00-\u9fff々]")
 _SOUND_RE = re.compile(r"\[sound:[^\]]*\]", re.IGNORECASE)
 _TYPE_RE = re.compile(r"\[\[type:[^\]]*\]\]", re.IGNORECASE)
 
@@ -82,6 +90,7 @@ class AnnotatedText:
         # ruby element each plain char belongs to (or None)
         ruby_of: list[_RubyGroup | None] = []
         ruby_groups: list[_RubyGroup] = []
+        self._bracketed: set[int] = set()
 
         i, n = 0, len(text)
 
@@ -161,9 +170,15 @@ class AnnotatedText:
                 close = text.find("]", i + 1)
                 if close != -1:
                     content = text[i + 1 : close]
-                    if plain_chars and orig_idx[-1] + 1 == i and is_kana_only(content):
-                        # reading belongs to the previous plain char
+                    if (plain_chars and is_kana_only(content)
+                            and _INLINE_ENDS_RE.fullmatch(text, orig_idx[-1] + 1, i)):
+                        # A single reading can cover several tokens, including
+                        # formatted compounds such as 東京<b>大学</b>[とうきょうだいがく].
                         end_after[-1] = close + 1
+                        pos = len(plain_chars) - 1
+                        while pos >= 0 and pos not in self._bracketed and _KANJI.fullmatch(plain_chars[pos]):
+                            self._bracketed.add(pos)
+                            pos -= 1
                         i = close + 1
                         continue
 
@@ -209,16 +224,38 @@ class AnnotatedText:
             end = max(end, last_group.orig_end)
         return (start, end)
 
-    def render(self, segments: list[tuple[int, int, str | None]]) -> str:
+    def render(
+        self,
+        segments: list[tuple[int, int, str | None]],
+        *,
+        generated: dict[tuple[int, int], list[tuple[int, int, str]]] | None = None,
+    ) -> str:
         """
         Build the highlighted HTML of the original sentence.
 
         ``segments``: (plain_start, plain_end, status) sorted by plain
         position; status None means the text is emitted without a span.
+        Generated readings use token-relative character offsets, independent of HTML.
         """
         if not segments:
             return self.original
-        return _insert_spans(self.original, _resolve_overlaps(self, segments))
+        wrappers = [
+            _Wrapper(left, right, f'<span morph-status="{status}">', "</span>")
+            for left, right, status in _resolve_overlaps(self, segments)
+            if left < right
+        ]
+        for (start, end), readings in (generated or {}).items():
+            left, right = self.original_span(start, end)
+            # Only inline formatting may intervene. Keep existing annotations,
+            # media placeholders and structural markup intact.
+            if any(self._ruby_of[start:end]) or end - 1 in self._bracketed:
+                continue
+            if _INLINE_TAG_RE.sub("", self.original[left:right]) != self.plain[start:end]:
+                continue
+            for first, last, reading in readings:
+                base = self.original_span(start + first, start + last)
+                wrappers.append(_Wrapper(*base, "<ruby>", f"<rt>{reading}</rt></ruby>"))
+        return _insert_wrappers(self.original, wrappers)
 
 
 def strip_furigana(text: str) -> str:
@@ -291,21 +328,67 @@ def _resolve_overlaps(
     return intervals
 
 
-def _insert_spans(original: str, intervals: list[tuple[int, int, str | None]]) -> str:
+class _Wrapper(NamedTuple):
+    start: int
+    end: int
+    opening: str
+    closing: str
+
+
+def _inline_wrappers(original: str):
+    """Keep the exact spelling and attributes of paired source formatting."""
+    stack = []
+    for tag in _INLINE_TAG_RE.finditer(original):
+        if not tag[1]:
+            if not tag[0].endswith("/>"):
+                stack.append(tag)
+        elif stack and stack[-1][2].lower() == tag[2].lower():
+            opening = stack.pop()
+            if opening.end() < tag.start():
+                yield _Wrapper(opening.start(), tag.end(), opening[0], tag[0])
+
+
+def _insert_wrappers(original: str, wrappers: list[_Wrapper]) -> str:
+    """Nest highlights, ruby and original formatting without crossing HTML tags."""
+    # Each event opens or closes a wrapper and consumes only pre-existing tags.
+    events = []
+    for wrapper in wrappers:
+        events.append((wrapper.start, True, 0, wrapper))
+        events.append((wrapper.end, False, 0, wrapper))
+    for wrapper in _inline_wrappers(original):
+        events.append((wrapper.start, True, len(wrapper.opening), wrapper))
+        events.append((wrapper.end - len(wrapper.closing), False, len(wrapper.closing), wrapper))
+
+    active: list[_Wrapper] = []
+    emitted: list[_Wrapper] = []
     out: list[str] = []
+
+    def transition():
+        # A style spanning a reading boundary closes before <rt> and reopens
+        # on the following text. Adjacent tag events need no empty elements.
+        common = 0
+        while common < min(len(active), len(emitted)) and active[common] == emitted[common]:
+            common += 1
+        out.extend(item.closing for item in reversed(emitted[common:]))
+        out.extend(item.opening for item in active[common:])
+        emitted[common:] = active[common:]
+
     cursor = 0
-    for start, end, status in intervals:
-        if end <= start:
-            continue
-        start = max(start, cursor)
-        if start >= len(original):
-            break
-        out.append(original[cursor:start])
-        text = original[start:end]
-        if status is not None:
-            out.append(f'<span morph-status="{status}">{text}</span>')
+    for pos, opening, consumed, wrapper in sorted(events, key=lambda event: event[:2]):
+        if pos > cursor:
+            transition()
+            out.append(original[cursor:pos])
+        cursor = max(cursor, pos + consumed)
+        if not opening:
+            active.remove(wrapper)
+        elif consumed:
+            active.append(wrapper)
         else:
-            out.append(text)
-        cursor = end
+            # Enclose source styles ending inside this token or ruby base.
+            index = len(active)
+            while index and active[index - 1].end < wrapper.end:
+                index -= 1
+            active.insert(index, wrapper)
+    transition()
     out.append(original[cursor:])
     return "".join(out)
