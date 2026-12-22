@@ -1,6 +1,6 @@
 from aqt import mw
 from aqt.qt import QAction, QDialog, qconnect
-from aqt.utils import showInfo, tooltip
+from aqt.utils import showInfo, showText, tooltip
 
 from .src.get_diff import (
     SENTENCE_OUTPUT_FIELDS,
@@ -12,7 +12,7 @@ from .src.get_diff import (
 )
 from .src.mecab_controller.basic_mecab_controller import MecabProcessError
 from .src.preview import PreviewDialog
-from .src.settings import SettingsDialog, label
+from .src.settings import SettingsDialog, label, sentence_sort_options
 
 
 def get_config():
@@ -23,6 +23,7 @@ def get_config():
             "deck_name": "Mining",
             "word_field": "Word",
             "sentence_field": "SentenceReading",
+            "sentence_sort": "difficulty",
             "generate_furigana": False,
             "kanji_deck": "Kanji",
             "kanji_field": "Kanji",
@@ -31,6 +32,22 @@ def get_config():
             "koohii_story_field": "",
         }
     return config
+
+
+def _show_frequency_results(plan):
+    if plan.positions or plan.fields:
+        status = label("Sorting complete.", "Сортировка завершена.")
+    else:
+        status = label("Cards and fields are already up to date.",
+                       "Позиции карточек и поля заметок уже актуальны.")
+    if plan.missing_words:
+        heading = label("Frequent words missing from the deck (occurrences)",
+                        "Частые слова, которых нет в колоде (число вхождений)")
+        rows = [f"{i}. {word} — {count}" for i, (word, count) in enumerate(plan.missing_words, 1)]
+        report = "\n".join([heading, *rows])
+    else:
+        report = label("No missing words found.", "Новых слов в предложениях не найдено.")
+    showText(f"{status}\n\n{report}", title=sentence_sort_options()["word_frequency"], copyBtn=True)
 
 
 def _run_reorder(prepare, deck_key, title, undo_label):
@@ -46,6 +63,9 @@ def _run_reorder(prepare, deck_key, title, undo_label):
         col = mw.col
         config = get_config()
         plan = prepare(config)
+        if plan.sentence_sort == "word_frequency" and not (plan.positions or plan.fields):
+            _show_frequency_results(plan)
+            return
         dialog = PreviewDialog(mw, title, config[deck_key], plan)
         if dialog.exec() != QDialog.DialogCode.Accepted or not (plan.positions or plan.fields):
             return
@@ -55,7 +75,10 @@ def _run_reorder(prepare, deck_key, title, undo_label):
             return
         apply_plan(col, undo_label, plan)
         mw.reset()
-        tooltip("Finished reordering")
+        if plan.sentence_sort == "word_frequency":
+            _show_frequency_results(plan)
+        else:
+            tooltip("Finished reordering")
     except (ValueError, KeyError, MecabProcessError) as error:
         showInfo(f"Unable to reorder cards. {error}")
     finally:
@@ -75,12 +98,14 @@ def _reorder_sentences(config):
         config["sentence_field"],
         mature_list=get_mature_words(deck_name, word_field),
         young_list=get_young_words(deck_name, word_field),
+        sentence_sort=config.get("sentence_sort", "difficulty"),
+        word_field=word_field,
         generate_furigana=config.get("generate_furigana", False),
     )
 
 
-def test_function() -> None:
-    _run_reorder(_reorder_sentences, "deck_name", action.text(), "Difficulty based reorder")
+def sort_sentences() -> None:
+    _run_reorder(_reorder_sentences, "deck_name", action.text(), action.text())
 
 
 def _reorder_kanji(config):
@@ -110,9 +135,9 @@ def open_settings():
 
 
 menu = mw.form.menuTools.addMenu(label("Anki Difficulty Sorter", "Сортировка по сложности"))
-action = QAction(label("Difficulty based reorder", "Сортировать предложения"), menu)
+action = QAction(label("Sort sentences", "Сортировать предложения"), menu)
 kanji_button = QAction(label("Sort kanji", "Сортировать кандзи"), menu)
-qconnect(action.triggered, test_function)
+qconnect(action.triggered, sort_sentences)
 qconnect(kanji_button.triggered, sort_kanji)
 menu.addAction(action)
 menu.addAction(kanji_button)

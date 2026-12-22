@@ -4,6 +4,7 @@ Audit baseline is Git `4975cdf`. Checked items reflect code or audit evidence.
 
 ## Implemented
 
+- [x] [Switch sentence ordering](README.md#choose-the-sentence-order) between difficulty and local word frequency. Show word counts in the preview and retain difficulty in `Comment`. Use the same spelling matches for ranking and the ten most frequent missing words.
 - [x] Group both actions under a Tools submenu and provide settings for decks, input fields, the story toggle and both story destinations, also accessible from the add-on manager.
 - [x] Analyze sentence text through MeCab, using the existing familiarity cutoffs and difficulty formula.
 - [x] Remove supported furigana from analysis and preserve it in highlighted fields. Optionally [generate missing readings from MeCab](README.md#generate-furigana-from-plain-sentences) in `am-highlighted`, including words with nested inline formatting.

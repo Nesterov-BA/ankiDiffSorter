@@ -1,7 +1,10 @@
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from heapq import nsmallest
+from html import unescape
 from typing import NamedTuple
+from unicodedata import normalize
 
 from aqt import mw
 
@@ -20,6 +23,7 @@ SENTENCE_OUTPUT_FIELDS = (
     "am-unknown-morphs",
 )
 KANJI_PATTERN = re.compile(r"[\u4e00-\u9faf]")
+WORD_CHARACTER = re.compile(r"[ぁ-ゖァ-ヺ\u4e00-\u9faf]")
 
 
 def _collection():
@@ -56,6 +60,8 @@ class PositionChange(NamedTuple):
     card_id: int
     before: int
     after: int
+    word: str | None = None
+    frequency: int | None = None
 
 
 class FieldChange(NamedTuple):
@@ -70,6 +76,8 @@ class ReorderPlan:
     deck_name: str
     positions: list[PositionChange] = field(default_factory=list)
     fields: list[FieldChange] = field(default_factory=list)
+    sentence_sort: str | None = None
+    missing_words: list[tuple[str, int]] = field(default_factory=list)
 
     def add_fields(self, note, values):
         for name, value in values.items():
@@ -78,11 +86,10 @@ class ReorderPlan:
             if note[name] != value:
                 self.fields.append(FieldChange(note.id, name, note[name], value))
 
-    def add_note(self, note, values, text, cards, position):
-        self.add_fields(note, values)
+    def add_positions(self, text, cards, position, *, word=None, frequency=None):
         for cid, due in cards:
             if due != position:
-                self.positions.append(PositionChange(text, cid, due, position))
+                self.positions.append(PositionChange(text, cid, due, position, word, frequency))
 
 
 def apply_plan(col, title, plan):
@@ -216,7 +223,8 @@ def plan_kanji(words_deck, word_field, kanji_deck, kanji_field, *, story_config=
         ranks = {kanji: rank for rank, (kanji, _) in enumerate(ranked, 1)}
 
         for nid, (note, kanji) in targets.items():
-            plan.add_note(note, {"Frequency": str(counts[kanji])}, kanji, groups[nid], ranks[kanji])
+            plan.add_fields(note, {"Frequency": str(counts[kanji])})
+            plan.add_positions(kanji, groups[nid], ranks[kanji])
         return plan, ranked
     finally:
         mw.progress.finish()
@@ -351,18 +359,37 @@ def _token_spans(annotated: AnnotatedText, tokens) -> list[tuple[int, int] | Non
     return spans
 
 
-def _reading_key(token):
+class _ReadingKey(NamedTuple):
+    kana_only: bool
+    reading: str
+    pos: PartOfSpeech
+
+    def other_spelling(self) -> "_ReadingKey":
+        # Bridge kana and kanji spellings without merging kanji homophones.
+        return _ReadingKey(not self.kana_only, self.reading, self.pos)
+
+
+def _reading_key(token) -> _ReadingKey | None:
     headword = token.headword
     if not headword or token.word != headword or token.part_of_speech in (
         PartOfSpeech.unknown, PartOfSpeech.symbol,
     ):
         return None
     if is_kana_str(headword):
-        return True, to_katakana(headword), token.part_of_speech
+        return _ReadingKey(True, to_katakana(headword), token.part_of_speech)
     reading = token.katakana_reading
     if KANJI_PATTERN.search(headword) and reading and is_kana_str(reading):
-        return False, to_katakana(reading), token.part_of_speech
+        return _ReadingKey(False, to_katakana(reading), token.part_of_speech)
     return None
+
+
+def _dictionary_readings(words, mecab):
+    """Look up whole dictionary forms, since an inflected token has a surface reading."""
+    for word, tokens in zip(words, mecab.translate_many(words), strict=True):
+        if len(tokens) == 1 and tokens[0].word == word:
+            key = _reading_key(tokens[0])
+            if key is not None:
+                yield word, key
 
 
 class _Vocabulary:
@@ -378,11 +405,8 @@ class _Vocabulary:
                     words.setdefault(word, status)
                     self.exact.setdefault(word, status)
 
-        for word, tokens in zip(words, mecab.translate_many(words), strict=True):
-            if len(tokens) == 1 and tokens[0].word == word:
-                key = _reading_key(tokens[0])
-                if key is not None:
-                    self.readings.setdefault(key, words[word])
+        for word, key in _dictionary_readings(words, mecab):
+            self.readings.setdefault(key, words[word])
 
     def status(self, token):
         exact = self.exact.get(token.headword)
@@ -391,9 +415,7 @@ class _Vocabulary:
         key = _reading_key(token)
         if key is None:
             return None
-        is_kana, reading, pos = key
-        # Bridge kana and kanji spellings without merging kanji homophones.
-        return self.readings.get((not is_kana, reading, pos))
+        return self.readings.get(key.other_spelling())
 
 
 def _token_ruby(token) -> list[tuple[int, int, str]] | None:
@@ -431,19 +453,15 @@ def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
     young_count = 0
     segments = []
     generated = {}
-    headwords = []
     unknown_headwords = set()
     for token, span in zip(tokens, spans):
-        headword = token.headword
-        headwords.append(headword)
-
         status = vocabulary.status(token)
         if status == "learning":
             young_count += 1
         elif status is None and token.part_of_speech is not PartOfSpeech.symbol and is_japanese(
             token.word
         ):
-            unknown_headwords.add(headword)
+            unknown_headwords.add(token.headword)
             status = "unknown"
 
         if status is not None and span is not None:
@@ -476,7 +494,7 @@ def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
     return (
         difficulty,
         formatted_sentence,
-        ", ".join(headwords),
+        tokens,
         ", ".join(sorted(unknown_headwords)),
     )
 
@@ -528,40 +546,118 @@ def calculate_notes_difficulties(deck, field, mature_list, young_list):
     apply_plan(_collection(), "Difficulty based reorder", plan)
 
 
-def plan_sentences(deck, field, mature_list, young_list, *, generate_furigana=False):
+class _WordTarget(NamedTuple):
+    word: str
+    note_id: int
+    sentence: str
+
+
+def _word_frequencies(
+    occurrences: Counter[tuple[str, PartOfSpeech]], deck_words: set[str], mecab,
+) -> tuple[Counter[str], list[tuple[str, int]]]:
+    """Resolve each spelling once for both the card order and the missing-word report."""
+    counts: Counter[str] = Counter()
+    missing: Counter[str] = Counter()
+    aliases: defaultdict[_ReadingKey, set[str]] = defaultdict(set)
+    for word, key in _dictionary_readings(deck_words, mecab):
+        aliases[key.other_spelling()].add(word)
+        if key.kana_only:  # Kana can also be written in the other syllabary.
+            aliases[key].add(word)
+
+    unmatched = {
+        word for word, _ in occurrences if word not in deck_words and WORD_CHARACTER.search(word)
+    }
+    matches = {
+        word: aliases[key] for word, key in _dictionary_readings(unmatched, mecab)
+        if key in aliases
+    }
+    for (word, pos), count in occurrences.items():
+        if word in deck_words:
+            counts[word] += count
+            continue
+        if word in matches:
+            # A shared reading can establish presence without identifying a unique card.
+            if len(matches[word]) == 1:
+                target, = matches[word]
+                counts[target] += count
+            continue
+        if word in unmatched and pos not in (
+            PartOfSpeech.symbol, PartOfSpeech.particle, PartOfSpeech.bound_auxiliary,
+        ):
+            missing[word] += count
+
+    return counts, nsmallest(10, missing.items(), key=lambda item: (-item[1], item[0]))
+
+
+def plan_sentences(
+    deck, field, mature_list, young_list, *, generate_furigana=False,
+    sentence_sort: str = "difficulty", word_field: str = "Word",
+) -> ReorderPlan:
+    """Keep the same analysis fields for both orders and rank only eligible new cards."""
     col = _collection()
+    if sentence_sort not in ("difficulty", "word_frequency"):
+        raise ValueError("sentence_sort must be 'difficulty' or 'word_frequency'.")
+    by_frequency = sentence_sort == "word_frequency"
+    if by_frequency and word_field in SENTENCE_OUTPUT_FIELDS:
+        raise ValueError(f"'{word_field}' is a generated field. Configure a different word field.")
     if not isinstance(generate_furigana, bool):
         raise ValueError("generate_furigana must be true or false.")
     if field in SENTENCE_OUTPUT_FIELDS:
         raise ValueError(f"'{field}' is a generated field. Configure a different sentence field.")
 
     rows = list(_deck_rows(col, deck))
-    plan = ReorderPlan(deck)
+    plan = ReorderPlan(deck, sentence_sort=sentence_sort)
     if not rows:
         return plan
 
-    groups = {row[1]: [] for row in rows}
+    groups: dict[int, list[tuple[int, int]]] = {row[1]: [] for row in rows}
     for cid, nid, due in _new_cards(rows):
         groups[nid].append((cid, due))
 
-    mw.progress.start(label="Calculating difficulties…", immediate=True)
+    mw.progress.start(label="Analyzing sentences…", immediate=True)
     try:
         mecab = mecab_controller.MecabController()
         vocabulary = _Vocabulary(mature_list, young_list, mecab)
+        occurrences: Counter[tuple[str, PartOfSpeech]] = Counter()
+        deck_words: set[str] = set()
+        targets: list[_WordTarget] = []
         for nid, eligible_cards in groups.items():
             note = col.get_note(nid)
             if field not in note:
                 raise ValueError(f"Note {nid} is missing the field '{field}'")
-            difficulty, formatted, headwords, unknowns = _analyze(
+            difficulty, formatted, tokens, unknowns = _analyze(
                 note[field], vocabulary, mecab, generate_furigana=generate_furigana
             )
             fields = {
                 "Comment": str(difficulty),
                 "am-highlighted": formatted,
-                "am-all-morphs": headwords,
+                "am-all-morphs": ", ".join(token.headword for token in tokens),
                 "am-unknown-morphs": unknowns,
             }
-            plan.add_note(note, fields, note[field], eligible_cards, difficulty)
+            plan.add_fields(note, fields)
+            if not by_frequency:
+                plan.add_positions(note[field], eligible_cards, difficulty)
+                continue
+
+            # All scoped sentences contribute, even on review-only notes.
+            for token in tokens:
+                occurrences[normalize("NFKC", token.headword), token.part_of_speech] += 1
+
+            if word_field not in note:
+                if eligible_cards:
+                    raise ValueError(f"Note {nid} is missing the field '{word_field}'")
+                continue
+            word = normalize("NFKC", unescape(AnnotatedText(note[word_field]).plain)).strip()
+            if word:
+                deck_words.add(word)
+            if eligible_cards:
+                targets.append(_WordTarget(word, nid, note[field]))
+
+        if by_frequency:
+            counts, plan.missing_words = _word_frequencies(occurrences, deck_words, mecab)
+            targets.sort(key=lambda target: (-counts[target.word], target.word, target.note_id))
+            for rank, (word, nid, sentence) in enumerate(targets, 1):
+                plan.add_positions(sentence, groups[nid], rank, word=word, frequency=counts[word])
         return plan
     finally:
         mw.progress.finish()

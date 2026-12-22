@@ -19,7 +19,7 @@ def run_smoke(archive, directory):
     from anki.lang import set_lang
     from aqt.addons import InstallOk
     from aqt.profiles import ProfileManager
-    from aqt.qt import QDialogButtonBox, QMessageBox, QTabWidget, QTimer
+    from aqt.qt import QDialogButtonBox, QMessageBox, QTabWidget, QTextBrowser, QTimer
 
     set_lang("en_US")
     base = directory / "Anki"
@@ -77,8 +77,11 @@ def run_smoke(archive, directory):
         "Vocabulary": "犬", "Expression": "すべて", "Comment": "original",
         "am-highlighted": "", "am-all-morphs": "", "am-unknown-morphs": "",
     })
+    new_card = sentence.cards()[0]
+    new_card.due = 45
+    col.update_card(new_card)
     learned = add_note("Words::Learned", {
-        "Vocabulary": "全て", "Expression": "全て、何<b>度</b>か", "Comment": "",
+        "Vocabulary": "全て", "Expression": "全て、何<b>度</b>か、犬、犬、いぬ、猫、猫", "Comment": "",
         "am-highlighted": "", "am-all-morphs": "", "am-unknown-morphs": "",
     })
     review = learned.cards()[0]
@@ -111,6 +114,7 @@ def run_smoke(archive, directory):
                 assert isinstance(dialog, addon.SettingsDialog)
                 buttons = dialog.findChild(QDialogButtonBox)
                 assert dialog.values()["deck_name"] == "Mining"
+                assert dialog.values()["sentence_sort"] == "difficulty"
                 assert not dialog.generate_furigana.isChecked()
                 dialog.generate_furigana.setChecked(True)
                 for key, value in chosen.items():
@@ -140,6 +144,7 @@ def run_smoke(archive, directory):
                     dialog.sentence.setEditText("Expression")
                     buttons.button(QDialogButtonBox.StandardButton.Save).click()
                 else:
+                    dialog.sentence_sort.setCurrentIndex(dialog.sentence_sort.findData("word_frequency"))
                     dialog.story_group.setChecked(False)
                     buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
             except Exception as error:
@@ -159,12 +164,18 @@ def run_smoke(archive, directory):
     assert addon.get_config() == saved_config
     assert col.undo_status().last_step == before_settings
 
+    def select_frequency():
+        dialog = app.activeModalWidget()
+        dialog.sentence_sort.setCurrentText("Word frequency in sentences")
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+
     def toggle_stories(enabled):
         errors = []
 
         def toggle():
             dialog = app.activeModalWidget()
             try:
+                assert dialog.sentence_sort.currentData() == "word_frequency"
                 assert dialog.story_group.isChecked() != enabled
                 dialog.story_group.setChecked(enabled)
                 for key, value in destinations.items():
@@ -187,6 +198,23 @@ def run_smoke(archive, directory):
         old_due = col.get_card(cid).due
         before = col.undo_status().last_step
         errors = []
+        frequency = note.id == sentence.id and saved_config["sentence_sort"] == "word_frequency"
+        reports = []
+
+        def inspect_report():
+            dialog = app.activeModalWidget()
+            try:
+                assert dialog.windowTitle() == "Word frequency in sentences"
+                report = dialog.findChild(QTextBrowser).toPlainText()
+                assert "1. 猫 — 2" in report and "犬" not in report and "全て" not in report
+                assert "すべて" not in report and "いぬ" not in report
+                assert col.get_card(cid).due == due
+                reports.append(report)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                if dialog:
+                    dialog.reject()
 
         def inspect_preview(accept, stale=False):
             dialog = app.activeModalWidget()
@@ -196,6 +224,9 @@ def run_smoke(archive, directory):
                 positions = tabs.widget(0).model().rows
                 fields = tabs.widget(1).model().rows
                 assert [(row.card_id, row.before, row.after) for row in positions] == [(cid, old_due, due)]
+                if frequency:
+                    assert tabs.widget(0).model().headers[-2:] == ("Word", "Count")
+                    assert (positions[0].word, positions[0].frequency) == ("犬", 3)
                 assert (note.id, field, note[field], expected) in fields
                 if note.id == kanji.id:
                     expected_fields = {"Frequency", *destinations.values()} if stories else {"Frequency"}
@@ -209,6 +240,8 @@ def run_smoke(archive, directory):
                     col.update_card(card)
                     QTimer.singleShot(0, dismiss_stale)
                 if accept:
+                    if frequency and not stale:
+                        QTimer.singleShot(0, inspect_report)
                     next(button for button in buttons.buttons() if button.text() == "Apply").click()
                 else:
                     buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
@@ -270,9 +303,13 @@ def run_smoke(archive, directory):
                     dialog.reject()
 
         step = col.undo_status().last_step
-        QTimer.singleShot(0, close_empty_preview)
+        QTimer.singleShot(0, inspect_report if frequency else close_empty_preview)
         commands[name].trigger()
         assert not errors, errors
+        if frequency:
+            assert len(reports) == 2 and reports[0].startswith("Sorting complete.")
+            assert "already up to date" in reports[1]
+            assert reports[0].splitlines()[1:] == reports[1].splitlines()[1:]
         assert col.undo_status().last_step == step
         assert mw.form.actionUndo.isEnabled() and name in mw.form.actionUndo.text()
         mw.form.actionUndo.trigger()
@@ -283,7 +320,12 @@ def run_smoke(archive, directory):
     with patch.object(finder.shutil, "which", return_value=None), patch.object(
         finder, "default_hardcoded_paths", return_value=()
     ), patch.object(basic, "find_best_dic_dir", return_value=str(finder.SUPPORT_DIR)):
-        trigger_and_undo("Difficulty based reorder", sentence, "Comment", "0", 0)
+        trigger_and_undo("Sort sentences", sentence, "Comment", "0", 0)
+        QTimer.singleShot(0, select_frequency)
+        commands["Settings…"].trigger()
+        saved_config["sentence_sort"] = "word_frequency"
+        assert addon.get_config() == saved_config
+        trigger_and_undo("Sort sentences", sentence, "Comment", "0", 1)
         assert Path(finder.find_executable("mecab")).parent == installed / "src/mecab_controller/support"
     toggle_stories(False)
     trigger_and_undo("Sort kanji", kanji, "Frequency", "1", 1, stories=False)
@@ -302,10 +344,10 @@ def run_smoke(archive, directory):
 
     before = col.undo_status().last_step
     QTimer.singleShot(0, dismiss_error)
-    commands["Difficulty based reorder"].trigger()
+    commands["Sort sentences"].trigger()
     assert len(errors) == 1 and "Comment" in errors[0]
     assert col.undo_status().last_step == before
-    assert commands["Difficulty based reorder"].isEnabled() and commands["Sort kanji"].isEnabled()
+    assert commands["Sort sentences"].isEnabled() and commands["Sort kanji"].isEnabled()
     print("Both Tools actions, Edit > Undo and invalid configuration feedback passed.", flush=True)
     mw.unloadProfileAndExit()
     app.exec()

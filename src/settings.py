@@ -21,6 +21,13 @@ def label(english, russian):
     return russian if lang.current_lang.startswith("ru") else english
 
 
+def sentence_sort_options() -> dict[str, str]:
+    return {
+        "difficulty": label("Sentence difficulty", "По сложности предложения"),
+        "word_frequency": label("Word frequency in sentences", "По частотности слова в предложениях"),
+    }
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent, col, config):
         super().__init__(parent)
@@ -102,6 +109,16 @@ class SettingsDialog(QDialog):
             inputs.append(field)
 
         if deck_key == "deck_name":
+            self.sentence_sort = QComboBox()
+            for mode, caption in sentence_sort_options().items():
+                self.sentence_sort.addItem(caption, mode)
+            saved_mode = config.get("sentence_sort", "difficulty")
+            self.sentence_sort.setCurrentIndex(self.sentence_sort.findData(saved_mode))
+            self.sentence_sort.setToolTip(label(
+                "Frequent words come first. Counts use all sentences in this deck and its subdecks.",
+                "Сначала идут частые слова. Учитываются все предложения колоды и подколод.",
+            ))
+            form.addRow(label("Sort by", "Сортировка"), self.sentence_sort)
             self.generate_furigana = QCheckBox(label(
                 "Generate furigana with MeCab in am-highlighted",
                 "Генерировать фуригану через MeCab в am-highlighted",
@@ -163,10 +180,16 @@ class SettingsDialog(QDialog):
             **{key: control.currentText() for key, control in self.controls.items()},
             **{key: control.currentData() for key, control in self.story_controls.items()},
             "stories_enabled": self.story_group.isChecked(),
+            "sentence_sort": self.sentence_sort.currentData(),
             "generate_furigana": self.generate_furigana.isChecked(),
         }
 
     def accept(self):
+        if self.sentence_sort.currentIndex() < 0:
+            self.error.setText(label("Choose a sentence sort order.", "Выберите сортировку предложений."))
+            self.error.show()
+            self.sentence_sort.setFocus()
+            return
         for control in self.controls.values():
             if not control.currentText().strip():
                 self.error.setText(label("Choose a deck and enter each field name.",

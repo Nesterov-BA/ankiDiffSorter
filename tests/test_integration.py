@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import pytest
 
 from src import get_diff
@@ -109,6 +111,209 @@ def test_sentence_reorder_preserves_history_and_undoes_comment(collection, contr
     assert card_snapshot(col, new_card.id) == original_new
     col.redo()
     assert col.get_note(note.id)["Comment"] == "13013"
+
+
+def test_word_frequency_uses_sentence_headwords_and_preserves_fields(collection, controller):
+    col = collection
+    deck = col.decks.id("Mining")
+    child = col.decks.id("Mining::Child")
+    elsewhere = col.decks.id("Elsewhere")
+    fields = ("Target", "Text", *get_diff.SENTENCE_OUTPUT_FIELDS)
+
+    def add(did, word, sentence):
+        return add_note(col, did, fields, {"Target": word, "Text": sentence}, ("Target", "Text"))
+
+    unseen = add(deck, "鳥", "犬小屋")
+    cat = add(deck, "猫", "猫")
+    dog = add(child, " <b>犬</b>[いぬ] ", "犬[いぬ]と<ruby>犬<rt>いぬ</rt></ruby>")
+    eat = add(deck, "食[た]べる", "食べた。")
+    learned = add(child, "別", "食べます。食べた。")
+    outside = add(elsewhere, "鳥", "鳥、鳥、鳥、鳥")
+    col.set_deck([cat.cards()[1].id], elsewhere)
+    col.sched.suspend_cards([unseen.cards()[1].id])
+    col.sched.bury_cards([dog.cards()[1].id])
+    for card in learned.cards():
+        card.type = card.queue = 2
+        card.ivl = 21
+        col.update_card(card)
+    notes = (unseen, cat, dog, eat, learned, outside)
+    before = {card.id: card_snapshot(col, card.id) for note in notes for card in note.cards()}
+    args = ("Mining", "Text", ["別"], [])
+    options = dict(sentence_sort="word_frequency", word_field="Target")
+    step = col.undo_status().last_step
+    difficulty = get_diff.plan_sentences(*args)
+    plan = get_diff.plan_sentences(*args, **options)
+    assert plan.fields == difficulty.fields
+    assert not difficulty.missing_words
+    assert plan.missing_words == [("犬小屋", 1)]
+    assert col.undo_status().last_step == step
+    assert [(p.word, p.frequency, p.after) for p in plan.positions] == [
+        ("食べる", 3, 1), ("食べる", 3, 1), ("犬", 2, 2), ("猫", 1, 3), ("鳥", 0, 4),
+    ]
+    get_diff.apply_plan(col, "Sort sentences", plan)
+    expected = deepcopy(before)
+    for card in eat.cards():
+        expected[card.id].due = 1
+    expected[dog.cards()[0].id].due = 2
+    expected[cat.cards()[0].id].due = 3
+    expected[unseen.cards()[0].id].due = 4
+    assert {cid: card_snapshot(col, cid) for cid in before} == expected
+    assert col.get_note(eat.id)["am-all-morphs"] == "食べる, た, 。"
+    assert col.get_note(eat.id)["Comment"] == "1001"
+    assert col.get_note(outside.id).fields == outside.fields
+    repeated = get_diff.plan_sentences(*args, **options)
+    assert not repeated.positions and not repeated.fields
+    assert repeated.missing_words == plan.missing_words
+    back = get_diff.plan_sentences(*args)
+    assert not back.fields and back.positions
+    col.undo()
+    assert {cid: card_snapshot(col, cid) for cid in before} == before
+    assert all(col.get_note(note.id).fields == note.fields for note in notes)
+
+
+def test_missing_words_exclude_all_scoped_targets_and_grammar(collection, controller):
+    col = collection
+    deck = col.decks.id("Mining")
+    child = col.decks.id("Mining::Child")
+    add_note(col, deck, MINING_FIELDS, {
+        "Word": "犬[いぬ]", "Sentence": "犬と猫を見た。鳥も見ます！魚、猫、ABC、123",
+    }, ("Word", "Sentence"))
+    review = add_note(col, child, MINING_FIELDS, {
+        "Word": "<ruby>猫<rt>ねこ</rt></ruby>", "Sentence": "山、山、山、川",
+    }).cards()[0]
+    review.type = review.queue = 2
+    col.update_card(review)
+    suspended = add_note(col, child, MINING_FIELDS, {"Word": "鳥", "Sentence": "川"})
+    buried = add_note(col, child, MINING_FIELDS, {"Word": "魚", "Sentence": "海"})
+    col.sched.suspend_cards(suspended.card_ids())
+    col.sched.bury_cards(buried.card_ids())
+    add_note(col, col.decks.id("Other"), MINING_FIELDS, {"Word": "見る", "Sentence": "月、月"})
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    assert plan.missing_words == [("山", 3), ("川", 2), ("見る", 2), ("海", 1)]
+
+
+@pytest.mark.parametrize("aru", ["有る", "在る"])
+def test_missing_words_recognize_kana_and_kanji_dictionary_forms(collection, controller, aru):
+    col = collection
+    deck = col.decks.id("Mining")
+    child = col.decks.id("Mining::Child")
+    add_note(col, deck, MINING_FIELDS, {
+        "Word": aru, "Sentence": "ある、できる、くる、ー、ーー、コーヒー",
+    })
+    add_note(col, child, MINING_FIELDS, {
+        "Word": "<b>出来[でき]る</b>", "Sentence": "あった。できた。きた。",
+    })
+    suspended = add_note(col, child, MINING_FIELDS, {"Word": "来る", "Sentence": "見た。"})
+    col.sched.suspend_cards(suspended.card_ids())
+    add_note(col, deck, MINING_FIELDS, {"Word": "みる", "Sentence": "箸"})
+    add_note(col, deck, MINING_FIELDS, {"Word": "橋", "Sentence": "コーヒー"})
+
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    assert plan.missing_words == [("コーヒー", 2), ("箸", 1)]
+
+
+def test_frequency_order_and_report_use_the_same_spelling_matches(collection, controller):
+    col = collection
+    deck = col.decks.id("Mining")
+    notes = [
+        add_note(col, deck, MINING_FIELDS, {"Word": word, "Sentence": sentence})
+        for word, sentence in (
+            ("やすい", "安かった。"),
+            ("&nbsp;ﾈｺ&nbsp;", "ねこ、猫"),
+            ("<b>泳[およ]ぐ</b>", "およいだ。泳ぐ。およぐ。"),
+        )
+    ]
+    for due, note in enumerate(notes, 10):
+        card = note.cards()[0]
+        card.due = due
+        col.update_card(card)
+    before = {note.id: card_snapshot(col, note.cards()[0].id) for note in notes}
+    args = ("Mining", "Sentence", [], [])
+    plan = get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    assert plan.fields == get_diff.plan_sentences(*args).fields
+    assert not plan.missing_words
+    assert [(p.word, p.frequency, p.after) for p in plan.positions] == [
+        ("泳ぐ", 3, 1), ("ネコ", 2, 2), ("やすい", 1, 3),
+    ]
+    get_diff.apply_plan(col, "Sort sentences", plan)
+    assert [note.cards()[0].due for note in notes] == [3, 2, 1]
+    repeat = get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    assert not repeat.positions and not repeat.fields and not repeat.missing_words
+    col.undo()
+    assert {note.id: card_snapshot(col, note.cards()[0].id) for note in notes} == before
+
+
+def test_frequency_exact_matches_and_ambiguous_readings(controller):
+    from collections import Counter
+    from src.mecab_controller.basic_types import PartOfSpeech
+
+    noun = PartOfSpeech.noun
+    occurrences = Counter({
+        ("橋", noun): 2, ("箸", noun): 3, ("はし", noun): 4,
+        ("は", PartOfSpeech.particle): 5,
+    })
+    counts, missing = get_diff._word_frequencies(occurrences, {"橋", "葉"}, controller)
+    assert counts == {"橋": 6}
+    assert missing == [("箸", 3)]
+
+    counts, missing = get_diff._word_frequencies(occurrences, {"橋", "箸"}, controller)
+    assert counts == {"橋": 2, "箸": 3}
+    assert not missing
+
+    counts, missing = get_diff._word_frequencies(occurrences, {"橋", "箸", "はし"}, controller)
+    assert counts == {"橋": 2, "箸": 3, "はし": 4}
+    assert not missing
+
+
+def test_missing_words_limit_and_tie_order(collection, controller):
+    col = collection
+    words = "犬猫鳥魚山川空海花木雨雪月風星"
+    add_note(col, col.decks.id("Mining"), MINING_FIELDS, {
+        "Word": "犬", "Sentence": "、".join(words) + "、鳥、できる、できる、できる",
+    })
+    add_note(col, col.decks.id("Mining"), MINING_FIELDS, {"Word": "出来る"})
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    tied = sorted(set(words) - {"犬", "鳥"})
+    assert plan.missing_words == [("鳥", 2)] + [(word, 1) for word in tied[:9]]
+
+
+def test_word_frequency_breaks_ties_by_word_then_note_id(collection, controller):
+    from anki.deck_config_pb2 import DeckConfig
+
+    col = collection
+    deck = col.decks.id("Mining")
+    config = col.decks.config_dict_for_deck_id(deck)
+    config["newGatherPriority"] = DeckConfig.Config.NEW_CARD_GATHER_PRIORITY_LOWEST_POSITION
+    config["newSortOrder"] = DeckConfig.Config.NEW_CARD_SORT_ORDER_NO_SORT
+    col.decks.update_config(config)
+    col.decks.select(deck)
+    notes = [
+        add_note(col, deck, MINING_FIELDS, {"Word": word, "Sentence": sentence})
+        for word, sentence in (("猫", "犬"), ("犬", "猫"), ("犬", ""))
+    ]
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    assert not plan.missing_words
+    get_diff.apply_plan(col, "Sort sentences", plan)
+    assert [note.cards()[0].due for note in notes] == [3, 1, 2]
+    queued = col.sched.get_queued_cards(fetch_limit=3)
+    assert [entry.card.id for entry in queued.cards] == [notes[i].cards()[0].id for i in (1, 2, 0)]
+
+
+def test_invalid_sentence_sort_or_missing_target_aborts_before_writes(collection, controller):
+    col = collection
+    deck = col.decks.id("Mining")
+    note = add_note(col, deck, MINING_FIELDS[1:], {"Sentence": "犬"})
+    step = col.undo_status().last_step
+    args = ("Mining", "Sentence", [], [])
+    with pytest.raises(ValueError, match="sentence_sort"):
+        get_diff.plan_sentences(*args, sentence_sort="invalid")
+    with pytest.raises(ValueError, match="generated field"):
+        get_diff.plan_sentences(*args, sentence_sort="word_frequency", word_field="Comment")
+    with pytest.raises(ValueError, match=f"Note {note.id} .*'Word'"):
+        get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    assert get_diff.plan_sentences(*args).fields
+    assert col.get_note(note.id).fields == note.fields
+    assert col.undo_status().last_step == step
 
 
 def test_generate_furigana_changes_only_highlighting_and_undoes(collection, controller):
@@ -471,6 +676,10 @@ def test_filtered_cards_and_filtered_deck_selection(collection, controller):
     with pytest.raises(ValueError, match="Choose a regular deck"):
         get_diff.calculate_notes_difficulties("Filtered", "Sentence", [], [])
 
+    target = add_note(col, mining, MINING_FIELDS, {"Word": "犬", "Sentence": "犬"})
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    assert [(p.card_id, p.frequency) for p in plan.positions] == [(target.cards()[0].id, 1)]
+    get_diff.apply_plan(col, "Sort sentences", plan)
     assert card_snapshot(col, cid) == original
     assert col.get_note(note.id)["Comment"] == "original"
 

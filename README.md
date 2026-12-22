@@ -2,18 +2,31 @@
 
 An Anki desktop add-on that assigns new-card positions for Japanese study. Open **Tools → Anki Difficulty Sorter** to run either command or change its settings.
 
-- **Difficulty based reorder** analyzes the configured sentence field with MeCab. It scores the sentence using familiar, learning and unknown headwords. Kana and kanji spellings such as `すべて` and `全て` can match by dictionary reading and part of speech. It writes the score to `Comment` and refreshes the Migaku-style fields `am-highlighted`, `am-all-morphs` and `am-unknown-morphs`.
+- **Sort sentences** analyzes the configured sentence field with MeCab. It scores the sentence using familiar, learning and unknown headwords. Kana and kanji spellings such as `すべて` and `全て` can match by dictionary reading and part of speech. It writes the score to `Comment` and refreshes the Migaku-style fields `am-highlighted`, `am-all-morphs` and `am-unknown-morphs`.
 - **Sort kanji** ranks kanji by how often they appear in the configured mining word field. Each source note contributes once, including when it has multiple cards. Repeated characters within the field still count. The add-on writes the count to `Frequency` and keeps the existing `Keyword`.
+
+### Choose the sentence order
+
+Open **Tools → Anki Difficulty Sorter → Settings… → Sort by**. Save the choice and run **Sort sentences** (formerly **Difficulty based reorder**). Changing the setting alone leaves the collection untouched.
+
+- **Sentence difficulty** (default) puts lower scores first.
+- **Word frequency in sentences** puts the most frequent target words first. Use dictionary forms in **Word field**. The sorter counts matching MeCab headwords in **Sentence field** across this deck and its subdecks, including review notes. For example, `食べた` and `食べます` each count toward `食べる`. Repeated words count each time. Multiple cards from one note contribute the sentence once.
+
+The preview shows **Word** and **Count** for changed positions. Sorting and the missing-word report use the same matching rules. Exact spellings take priority. For a different spelling, the sorter compares dictionary readings and parts of speech across hiragana, katakana and kanji. For example, a card for `泳ぐ` can now count `およいだ`. This can change positions on the next frequency sort. Difficulty scores and source fields stay unchanged.
+
+If multiple spellings in the deck could match a reading, the sorter leaves that occurrence out of individual counts and the missing-word list. It keeps distinct kanji spellings separate. MeCab can split a phrase or give a word an unexpected reading. Unmatched targets go last. Ties use spelling, then note ID.
+
+After frequency sorting, a copyable report lists up to ten frequent Japanese words missing from the configured **Word field**, with occurrence counts. The check covers all notes in the selected deck and subdecks, including words on new, review, suspended and buried cards. The report skips particles, auxiliary verbs, punctuation and isolated marks such as `ー`. Run **Sort sentences** again to see the list even when the order is already up to date. The report creates no cards.
 
 ### Generate furigana from plain sentences
 
 1. Open **Tools → Anki Difficulty Sorter → Settings…**. Under **Sentence field**, select a field containing the original Japanese text, such as `Sentence`.
 2. Enable **Generate furigana with MeCab in am-highlighted** and save. This option is off by default.
-3. Run **Difficulty based reorder**, inspect **Note fields** and the proposed positions, then apply. Display `{{am-highlighted}}` in the card template to show the readings above the kanji.
+3. Run **Sort sentences**, inspect **Note fields** and the proposed positions, then apply. Display `{{am-highlighted}}` in the card template to show the readings above the kanji.
 
 For example, MeCab supplies the reading for `食べ` in `食べた`. The add-on writes `<ruby>食<rt>た</rt></ruby>べ` inside the highlight span. The source field is unchanged. No separate reading field or furigana add-on is required. Existing readings in the input are preserved. Unknown words can lack readings and names or ambiguous words may receive the wrong reading.
 
-Inline formatting can cover part of a word. For example, `何<b>度</b>か` becomes `<ruby>何<b>度</b><rt>なんど</rt></ruby>か` inside the highlight span. Only `度` stays bold. Run **Difficulty based reorder** again to refresh older highlights.
+Inline formatting can cover part of a word. For example, `何<b>度</b>か` becomes `<ruby>何<b>度</b><rt>なんど</rt></ruby>か` inside the highlight span. Only `度` stays bold. Run **Sort sentences** again to refresh older highlights.
 
 With the same input, toggling generation only changes the highlighted output. Switching the sentence field can change tokenization and scores if the source text or spacing differs. Check the preview before applying.
 

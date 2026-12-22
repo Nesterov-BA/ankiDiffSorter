@@ -7,7 +7,7 @@ from aqt.qt import (
     QModelIndex, QTableView, QTabWidget, Qt, QVBoxLayout, qconnect,
 )
 
-from .settings import label
+from .settings import label, sentence_sort_options
 
 
 class ChangesModel(QAbstractTableModel):
@@ -49,17 +49,23 @@ class PreviewDialog(QDialog):
         heading.setText(label(f"Deck: {deck} (including subdecks)",
                               f"Колода: {deck} (включая подколоды)"))
         layout.addWidget(heading)
+        if plan.sentence_sort:
+            layout.addWidget(QLabel(sentence_sort_options()[plan.sentence_sort]))
         buttons = QDialogButtonBox()
         if plan.positions or plan.fields:
             tabs = QTabWidget()
             layout.addWidget(tabs)
             positions = sorted(plan.positions, key=lambda row: (row.after, row.card_id))
+            position_headers = (
+                label("Text", "Текст"), label("Card ID", "ID карточки"),
+                label("Current", "Сейчас"), label("Proposed", "После применения"),
+            )
+            if plan.sentence_sort == "word_frequency":
+                position_headers += (label("Word", "Слово"), label("Count", "Вхождений"))
             note_count = len({row.note_id for row in plan.fields})
             for caption, headers, rows, wide_columns in (
                 (label("Card positions", "Позиции карточек") + f" ({len(positions)})",
-                 (label("Text", "Текст"), label("Card ID", "ID карточки"),
-                  label("Current", "Сейчас"), label("Proposed", "После применения")),
-                 positions, (0,)),
+                 position_headers, positions, (0,)),
                 (label(f"Note fields · {note_count} notes", f"Поля заметок · заметок: {note_count}"),
                  (label("Note ID", "ID заметки"), label("Field", "Поле"),
                   label("Current", "Сейчас"), label("Proposed", "После применения")),

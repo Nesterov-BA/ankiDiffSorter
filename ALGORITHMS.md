@@ -1,6 +1,6 @@
 # Difficulty and ordering algorithms
 
-The [implementation](src/get_diff.py) contains two heuristics for choosing what to introduce next. Sentence scores depend on a learner's mining deck. Kanji ranks prioritize relevance to that deck's vocabulary. Neither has a calibrated scale of linguistic difficulty.
+The [implementation](src/get_diff.py) contains several heuristics for choosing what to introduce next. Sentence scores depend on a learner's mining deck. Kanji ranks prioritize relevance to that deck's vocabulary. Neither has a calibrated scale of linguistic difficulty.
 
 ## Sentence and vocabulary cards
 
@@ -28,7 +28,7 @@ difficulty = base_difficulty(unknown_count)
 
 All weights are fixed. The comments motivate the base as an i+1 heuristic, a smaller young-word penalty and a length penalty to separate longer texts. There is no documented fit, validation study or feature scaling. The jumps at 1, 2 and 3 unknowns dominate many short sentences. With enough tokens the additive penalties can override an adjacent unknown-count tier. Repeated unknowns affect length but are counted once in the base. Repeated learning tokens each add 10. Symbols and unclassified tokens contribute to length.
 
-On standard empty tokenization the score is zero. Missing sentence or output fields abort the current batch during preparation. MeCab failures propagate. Difficulty is saved in both `Comment` and eligible `due` positions. Equal scores produce the same due, without an add-on tie-breaker. `am-all-morphs` preserves token order and duplicates. `am-unknown-morphs` serializes distinct unknown headwords in Unicode order for reproducible output. One ruby element spanning several tokens is wrapped using the worst matched status (unknown > learning > known). That rule affects rendering only.
+On standard empty tokenization the score is zero. Missing sentence or output fields abort the current batch during preparation. MeCab failures propagate. Difficulty is saved in `Comment` in both modes. In the default difficulty mode, eligible `due` positions equal the score. Equal scores produce the same due, without an add-on tie-breaker. `am-all-morphs` preserves token order and duplicates. `am-unknown-morphs` serializes distinct unknown headwords in Unicode order for reproducible output. One ruby element spanning several tokens is wrapped using the worst matched status (unknown > learning > known). That rule affects rendering only.
 
 When `generate_furigana` is enabled, [the renderer](src/get_diff.py) reuses the surface reading of each aligned, highlighted token in the same analysis pass. It converts katakana to hiragana, uses the [controller formatter](src/mecab_controller/format.py) to separate okurigana and [split compound readings](src/mecab_controller/compound_furigana.py), and emits HTML ruby in the existing status span. For example, `取り戻す` gives `<ruby>取<rt>と</rt></ruby>り<ruby>戻<rt>もど</rt></ruby>す`. No second sentence tokenization is needed.
 
@@ -43,6 +43,27 @@ Verified examples with system MeCab 0.996, system IPADIC and the bundled user di
 | `犬[いぬ]` | Mature `犬` | No penalties. **0**. |
 | `犬 犬` | Neither | One distinct unknown, two tokens. 100 + 0 + 1 = **101**. |
 | `犬[いぬ]と<ruby>猫<rt>ねこ</rt></ruby>が走る。` | Mature `犬`, young `猫` | Unknowns `と`, `が`, `走る`. Six tokens including punctuation. 13,000 + 10 + 3 = **13,013**. |
+
+### Word frequency in sentences
+
+With `sentence_sort=word_frequency`, the planner counts occurrences in the same list of headwords used for `am-all-morphs`, before serialization. Each distinct note in the mining deck tree supplies its sentence once, including notes with only review, suspended or buried cards. Filtered cards are excluded. The planner strips markup and supported readings from the target word field, decodes HTML entities and trims whitespace. It uses Unicode NFKC on both word fields and sentence headwords, including half-width kana. A missing word field on a note with eligible cards aborts planning. Blank and unmatched targets get zero hits.
+
+The frequency order and missing-word report share a single lookup across all scoped word fields. Each sentence headword follows these rules in order.
+
+1. An exact normalized spelling receives the occurrence.
+2. Otherwise, compare whole dictionary forms using a batched MeCab lookup. Both forms must have matching katakana readings and parts of speech. At least one must be kana-only. Different kanji spellings never match each other by sound alone.
+3. A unique matching spelling receives the occurrence. Multiple matching spellings establish presence in the deck, but the count cannot be assigned unambiguously. In this case none receives the occurrence.
+4. Only unmatched headwords with at least one kana letter or kanji can enter the missing-word report. Exclude symbols, particles and bound auxiliaries. Show up to ten words by descending count, then Unicode order.
+
+```text
+count(word) = sum of occurrences assigned to that deck spelling
+sort_key(note) = (−count(word), word, note_id)
+position(note) = one-based index among notes with eligible new cards
+```
+
+All eligible siblings share the note's position. Compared with earlier exact-only counts, alternate spellings can raise a word's count and change new-card positions. This has no effect on the difficulty formula, generated fields or scheduling of learned cards. Counts and suggestions stay in memory.
+
+A possible third mode would sort by `(difficulty, −count(word), note_id)` and assign consecutive positions. It would keep easier sentences first and prefer frequent words within each equal score. This is a proposal only.
 
 ## Kanji cards
 
@@ -68,7 +89,7 @@ The same command looks up [kanji stories](DATASETS.md#kanji-stories) by the conf
 | Kanji | Stroke count, JLPT, school grade | Unused |
 | Kanji | Reading count and difficulty, radicals and components | Unused |
 | Kanji | Dependence on previously known kanji | Unused. Only target-card newness affects selection. |
-| Word | Frequency and JLPT | Unused for sentence scoring |
+| Word | Frequency and JLPT | Local frequency optionally determines positions. Neither affects difficulty scores. |
 | Word | Word length and constituent-kanji difficulty | Unused. Sentence length contributes in tokens. |
 | Word | Irregular readings and number of meanings | Unused as score features |
 | Word | Morphological complexity | Unused as a feature. Segmentation, dictionary headwords and correction rules affect token counts and familiarity. |
@@ -80,6 +101,8 @@ Exact headwords can conflate senses. A kana spelling can still be ambiguous, suc
 ## Cost
 
 Let `deck_cards` count eligible-to-read deck-tree rows, `review_hits` count review search results, and `sentence_notes` count distinct deck notes. Sentence collection work is linear in those counts at the Python level, excluding Anki query costs and native analysis. It deduplicates review evidence by note within each interval band, groups all rows in memory and buffers changed objects and generated field strings until save. Headword set lookups are expected constant time after hashing. Token classification and output assembly are linear in token/character volume apart from alignment and rendering. With `text_chars` input characters, repeated suffix slicing in furigana scanning can cost O(text_chars²). Sequential token search can rescan suffixes on alignment failures. Rendering sorts the segments and can scan and re-sort up to `token_count` segments for each ruby group. For `events` opening and closing boundaries and maximum formatting depth `depth`, merging formatting takes O(events log events + events × depth) time plus output copying. Per-note working memory is linear in text, token and rendered output volume. There is also [bounded controller-local token-cache memory](ARCHITECTURE.md#scheduling-and-storage). Native segmentation and subprocess launch costs are additional and dictionary-dependent.
+
+Frequency mode adds a linear pass over the emitted headwords, counts grouped by headword and part of speech, a reading index over scoped vocabulary and an O(n log n) sort of the n notes with eligible cards. Sorting and reporting share dictionary lookups for distinct deck words and unmatched candidate headwords. It does not tokenize sentences a second time.
 
 For kanji, with `source_chars` total source field characters and `target_kanji_count` unique target characters, counting and rank construction cost O(source_chars + target_kanji_count log target_kanji_count), plus target extraction and card/note loads and writes. Memory includes distinct source note IDs, target objects, pending writes and O(target_kanji_count) count and rank data. Source field values are streamed and only relevant characters are counted.
 
