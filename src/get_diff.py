@@ -9,8 +9,8 @@ from unicodedata import normalize
 from aqt import mw
 
 from . import mecab_controller
-from .furigana import AnnotatedText
-from .mecab_controller.basic_types import PartOfSpeech
+from .furigana import AnnotatedText, word_reading
+from .mecab_controller.basic_types import MecabParsedToken, PartOfSpeech
 from .mecab_controller.format import format_output
 from .mecab_controller.kana_conv import is_kana_str, to_hiragana, to_katakana
 from .stories import load_stories, story_candidates, story_field_options, story_updates
@@ -445,7 +445,33 @@ def _token_ruby(token) -> list[tuple[int, int, str]] | None:
     return ranges
 
 
-def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
+@dataclass(frozen=True)
+class MorphFilters:
+    """Exclude unwanted vocabulary candidates without discarding the underlying tokens."""
+    ignore_names: bool = False
+    single_character_filter: str = "off"
+
+    def __post_init__(self):
+        if not isinstance(self.ignore_names, bool):
+            raise ValueError("ignore_names must be true or false.")
+        if self.single_character_filter not in ("off", "kana", "all"):
+            raise ValueError("single_character_filter must be 'off', 'kana' or 'all'.")
+
+    def ignores(self, token: MecabParsedToken) -> bool:
+        if self.ignore_names and token.is_person_name:
+            return True
+        if self.single_character_filter == "off":
+            return False
+        # A stray kana can receive a longer headword. Preserve short kanji stems
+        # of longer dictionary forms, e.g. 見 in 見た.
+        surface = normalize("NFKC", token.word)
+        if len(surface) == 1 and is_kana_str(surface):
+            return True
+        headword = normalize("NFKC", token.headword)
+        return len(headword) == 1 and (self.single_character_filter == "all" or is_kana_str(headword))
+
+
+def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False, filters=MorphFilters()):
     """Tokenize (furigana-aware), classify and highlight in one pass."""
     annotated, tokens = _plain_tokens(sentence, mecab)
     spans = _token_spans(annotated, tokens)
@@ -458,13 +484,14 @@ def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
         status = vocabulary.status(token)
         if status == "learning":
             young_count += 1
-        elif status is None and token.part_of_speech is not PartOfSpeech.symbol and is_japanese(
-            token.word
-        ):
-            unknown_headwords.add(token.headword)
-            status = "unknown"
+        elif status is None:
+            if token.part_of_speech is PartOfSpeech.symbol or not is_japanese(token.word):
+                continue
+            if not filters.ignores(token):
+                unknown_headwords.add(token.headword)
+                status = "unknown"
 
-        if status is not None and span is not None:
+        if span is not None and (status is not None or generate_furigana):
             segments.append((span[0], span[1], status))
             if generate_furigana and (ruby := _token_ruby(token)):
                 generated[span] = ruby
@@ -499,7 +526,9 @@ def _analyze(sentence, vocabulary, mecab, *, generate_furigana=False):
     )
 
 
-def get_sentence_difficulty(sentence, mature_list, young_list, mecab, *, generate_furigana=False):
+def get_sentence_difficulty(
+    sentence, mature_list, young_list, mecab, *, generate_furigana=False, filters=MorphFilters(),
+):
     """
     Returns integer sentence difficulty based on a list of known words
     and a highlighted copy of the sentence.
@@ -512,7 +541,7 @@ def get_sentence_difficulty(sentence, mature_list, young_list, mecab, *, generat
     """
     vocabulary = _Vocabulary(mature_list, young_list, mecab)
     difficulty, formatted_sentence, _, _ = _analyze(
-        sentence, vocabulary, mecab, generate_furigana=generate_furigana
+        sentence, vocabulary, mecab, generate_furigana=generate_furigana, filters=filters
     )
     return difficulty, formatted_sentence
 
@@ -552,14 +581,41 @@ class _WordTarget(NamedTuple):
     sentence: str
 
 
+def _note_reading(note, word_field: str, sentence_field: str, word: str) -> str | None:
+    """Prefer a complete reading supplied by the note over an isolated dictionary guess."""
+    for name in (word_field + "ReadingHiragana", word_field + "Reading", word_field):
+        if name != sentence_field and name in note and note[name]:
+            reading = word_reading(note[name], word)
+            if reading and is_kana_str(reading):
+                return to_katakana(reading)
+    return None
+
+
+def _possible_readings(deck_words: set[str], mecab) -> set[tuple[str, PartOfSpeech]]:
+    """Use alternative whole-word dictionary readings only to screen suggestions."""
+    words = [word for word in deck_words if KANJI_PATTERN.search(word)]
+    readings = set()
+    for word, tokens in zip(words, mecab.translate_many(words, all_morphs=True), strict=True):
+        for token in tokens:
+            if token.word == word and not token.is_person_name and (key := _reading_key(token)):
+                readings.add((key.reading, key.pos))
+    return readings
+
+
 def _word_frequencies(
-    occurrences: Counter[tuple[str, PartOfSpeech]], deck_words: set[str], mecab,
+    occurrences: Counter[tuple[str, PartOfSpeech | None]], deck_words: set[str], mecab,
+    *, note_readings: dict[str, set[str]] | None = None,
 ) -> tuple[Counter[str], list[tuple[str, int]]]:
     """Resolve each spelling once for both the card order and the missing-word report."""
     counts: Counter[str] = Counter()
     missing: Counter[str] = Counter()
+    supplied: defaultdict[str, set[str]] = defaultdict(set)
+    for word, readings in (note_readings or {}).items():
+        for reading in readings:
+            supplied[reading].add(word)
     aliases: defaultdict[_ReadingKey, set[str]] = defaultdict(set)
-    for word, key in _dictionary_readings(deck_words, mecab):
+    unannotated = deck_words.difference(note_readings or {})
+    for word, key in _dictionary_readings(unannotated, mecab):
         aliases[key.other_spelling()].add(word)
         if key.kana_only:  # Kana can also be written in the other syllabary.
             aliases[key].add(word)
@@ -571,19 +627,29 @@ def _word_frequencies(
         word: aliases[key] for word, key in _dictionary_readings(unmatched, mecab)
         if key in aliases
     }
+    for word in unmatched:
+        if is_kana_str(word) and (targets := supplied.get(to_katakana(word))):
+            matches[word] = targets
+
+    possible = None
     for (word, pos), count in occurrences.items():
         if word in deck_words:
             counts[word] += count
             continue
-        if word in matches:
+        if word in matches and pos not in (PartOfSpeech.particle, PartOfSpeech.bound_auxiliary):
             # A shared reading can establish presence without identifying a unique card.
             if len(matches[word]) == 1:
                 target, = matches[word]
                 counts[target] += count
             continue
         if word in unmatched and pos not in (
-            PartOfSpeech.symbol, PartOfSpeech.particle, PartOfSpeech.bound_auxiliary,
+            None, PartOfSpeech.symbol, PartOfSpeech.particle, PartOfSpeech.bound_auxiliary,
         ):
+            if is_kana_str(word):
+                if possible is None:
+                    possible = _possible_readings(deck_words, mecab)
+                if (to_katakana(word), pos) in possible:
+                    continue
             missing[word] += count
 
     return counts, nsmallest(10, missing.items(), key=lambda item: (-item[1], item[0]))
@@ -592,6 +658,7 @@ def _word_frequencies(
 def plan_sentences(
     deck, field, mature_list, young_list, *, generate_furigana=False,
     sentence_sort: str = "difficulty", word_field: str = "Word",
+    filters: MorphFilters = MorphFilters(),
 ) -> ReorderPlan:
     """Keep the same analysis fields for both orders and rank only eligible new cards."""
     col = _collection()
@@ -618,15 +685,17 @@ def plan_sentences(
     try:
         mecab = mecab_controller.MecabController()
         vocabulary = _Vocabulary(mature_list, young_list, mecab)
-        occurrences: Counter[tuple[str, PartOfSpeech]] = Counter()
+        occurrences: Counter[tuple[str, PartOfSpeech | None]] = Counter()
+        seen_sentences: set[str] = set()
         deck_words: set[str] = set()
+        note_readings: defaultdict[str, set[str]] = defaultdict(set)
         targets: list[_WordTarget] = []
         for nid, eligible_cards in groups.items():
             note = col.get_note(nid)
             if field not in note:
                 raise ValueError(f"Note {nid} is missing the field '{field}'")
             difficulty, formatted, tokens, unknowns = _analyze(
-                note[field], vocabulary, mecab, generate_furigana=generate_furigana
+                note[field], vocabulary, mecab, generate_furigana=generate_furigana, filters=filters
             )
             fields = {
                 "Comment": str(difficulty),
@@ -639,9 +708,18 @@ def plan_sentences(
                 plan.add_positions(note[field], eligible_cards, difficulty)
                 continue
 
-            # All scoped sentences contribute, even on review-only notes.
-            for token in tokens:
-                occurrences[normalize("NFKC", token.headword), token.part_of_speech] += 1
+            # Compare surface forms before lemmatization. Only the frequency evidence
+            # is shared: each note still supplies its own target word and fields.
+            sentence_key = " ".join(token.word for token in tokens)
+            if sentence_key not in seen_sentences:
+                seen_sentences.add(sentence_key)
+                for token in tokens:
+                    # Preserve counts for cards already in the deck, even when
+                    # this occurrence would be excluded from suggestions.
+                    report_pos = token.part_of_speech
+                    if report_pos not in (PartOfSpeech.particle, PartOfSpeech.bound_auxiliary) and filters.ignores(token):
+                        report_pos = None
+                    occurrences[normalize("NFKC", token.headword), report_pos] += 1
 
             if word_field not in note:
                 if eligible_cards:
@@ -650,11 +728,15 @@ def plan_sentences(
             word = normalize("NFKC", unescape(AnnotatedText(note[word_field]).plain)).strip()
             if word:
                 deck_words.add(word)
+                if KANJI_PATTERN.search(word) and (reading := _note_reading(note, word_field, field, word)):
+                    note_readings[word].add(reading)
             if eligible_cards:
                 targets.append(_WordTarget(word, nid, note[field]))
 
         if by_frequency:
-            counts, plan.missing_words = _word_frequencies(occurrences, deck_words, mecab)
+            counts, plan.missing_words = _word_frequencies(
+                occurrences, deck_words, mecab, note_readings=note_readings,
+            )
             targets.sort(key=lambda target: (-counts[target.word], target.word, target.note_id))
             for rank, (word, nid, sentence) in enumerate(targets, 1):
                 plan.add_positions(sentence, groups[nid], rank, word=word, frequency=counts[word])

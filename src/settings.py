@@ -115,8 +115,9 @@ class SettingsDialog(QDialog):
             saved_mode = config.get("sentence_sort", "difficulty")
             self.sentence_sort.setCurrentIndex(self.sentence_sort.findData(saved_mode))
             self.sentence_sort.setToolTip(label(
-                "Frequent words come first. Counts use all sentences in this deck and its subdecks.",
-                "Сначала идут частые слова. Учитываются все предложения колоды и подколод.",
+                "Each distinct sentence counts once across the deck and subdecks. Repeated words still count.",
+                "Одинаковые предложения в колоде и подколодах учитываются один раз. "
+                "Повторы слова внутри предложения считаются каждый раз.",
             ))
             form.addRow(label("Sort by", "Сортировка"), self.sentence_sort)
             self.generate_furigana = QCheckBox(label(
@@ -129,6 +130,31 @@ class SettingsDialog(QDialog):
                 "Выберите выше поле с обычным текстом, например Sentence. Готовые чтения сохраняются.",
             ))
             form.addRow(self.generate_furigana)
+
+            self.ignore_names = QCheckBox(label(
+                "Ignore personal names", "Игнорировать имена и фамилии",
+            ))
+            self.ignore_names.setChecked(config.get("ignore_names", False) is True)
+            self.ignore_names.setToolTip(label(
+                "Skip names identified by MeCab in unknown words and missing-word suggestions.",
+                "Исключать имена людей, распознанные MeCab, из неизвестных слов и списка отсутствующих слов.",
+            ))
+            form.addRow(self.ignore_names)
+            self.single_character_filter = QComboBox()
+            for mode, caption in (
+                ("off", label("Keep all", "Учитывать все")),
+                ("kana", label("Ignore kana only", "Игнорировать только кану")),
+                ("all", label("Ignore all, including kanji", "Игнорировать все, включая кандзи")),
+            ):
+                self.single_character_filter.addItem(caption, mode)
+            saved_filter = config.get("single_character_filter", "off")
+            self.single_character_filter.setCurrentIndex(self.single_character_filter.findData(saved_filter))
+            self.single_character_filter.setToolTip(label(
+                "Applies to unknown words and suggestions. Kana only keeps single kanji such as 人.",
+                "Влияет на неизвестные слова и список отсутствующих слов. "
+                "Фильтр каны сохраняет слова из одного кандзи, например 人.",
+            ))
+            form.addRow(label("Single-character morphs", "Односимвольные морфемы"), self.single_character_filter)
 
         def refresh(deck_name):
             names = set()
@@ -181,10 +207,17 @@ class SettingsDialog(QDialog):
             **{key: control.currentData() for key, control in self.story_controls.items()},
             "stories_enabled": self.story_group.isChecked(),
             "sentence_sort": self.sentence_sort.currentData(),
+            "ignore_names": self.ignore_names.isChecked(),
+            "single_character_filter": self.single_character_filter.currentData(),
             "generate_furigana": self.generate_furigana.isChecked(),
         }
 
     def accept(self):
+        if self.single_character_filter.currentIndex() < 0:
+            self.error.setText(label("Choose a single-character filter.", "Выберите фильтр односимвольных морфем."))
+            self.error.show()
+            self.single_character_filter.setFocus()
+            return
         if self.sentence_sort.currentIndex() < 0:
             self.error.setText(label("Choose a sentence sort order.", "Выберите сортировку предложений."))
             self.error.show()

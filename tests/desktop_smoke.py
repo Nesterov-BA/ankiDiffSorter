@@ -81,13 +81,20 @@ def run_smoke(archive, directory):
     new_card.due = 45
     col.update_card(new_card)
     learned = add_note("Words::Learned", {
-        "Vocabulary": "全て", "Expression": "全て、何<b>度</b>か、犬、犬、いぬ、猫、猫", "Comment": "",
+        "Vocabulary": "全て", "VocabularyReadingHiragana": "すべて",
+        "Expression": "全て、何<b>度</b>か、犬、犬、いぬ、猫、猫、和栗、薫子、あ、く、田中くん", "Comment": "",
         "am-highlighted": "", "am-all-morphs": "", "am-unknown-morphs": "",
     })
     review = learned.cards()[0]
     review.type = review.queue = 2
     review.ivl = 21
     col.update_card(review)
+    duplicate = col.new_note(learned.note_type())
+    duplicate["Vocabulary"] = "君"
+    duplicate["VocabularyReadingHiragana"] = "きみ"
+    duplicate["Expression"] = "全て、何度か、犬、犬、いぬ、猫、猫、和栗、薫子、あ、く、田中くん"
+    col.add_note(duplicate, col.decks.id("Words::Child"))
+    col.sched.suspend_cards(duplicate.card_ids())
     legacy_koohii = load_stories()["犬"][1]
     assert "**dog**" in legacy_koohii
     kanji = add_note("Characters::Child", {
@@ -103,7 +110,9 @@ def run_smoke(archive, directory):
     chosen = dict(deck_name="Words", word_field="Vocabulary", sentence_field="Expression",
                   kanji_deck="Characters", kanji_field="Character")
     destinations = dict(rtk_story_field="Book story", koohii_story_field="Community story")
-    saved_config = config | chosen | destinations | {"generate_furigana": True}
+    saved_config = config | chosen | destinations | {
+        "generate_furigana": True, "ignore_names": True, "single_character_filter": "kana",
+    }
 
     def edit_settings(opener, save):
         errors = []
@@ -115,6 +124,11 @@ def run_smoke(archive, directory):
                 buttons = dialog.findChild(QDialogButtonBox)
                 assert dialog.values()["deck_name"] == "Mining"
                 assert dialog.values()["sentence_sort"] == "difficulty"
+                assert not dialog.ignore_names.isChecked()
+                assert dialog.single_character_filter.currentData() == "off"
+                assert dialog.single_character_filter.findData("all") >= 0
+                dialog.ignore_names.setChecked(True)
+                dialog.single_character_filter.setCurrentText("Ignore kana only")
                 assert not dialog.generate_furigana.isChecked()
                 dialog.generate_furigana.setChecked(True)
                 for key, value in chosen.items():
@@ -176,6 +190,8 @@ def run_smoke(archive, directory):
             dialog = app.activeModalWidget()
             try:
                 assert dialog.sentence_sort.currentData() == "word_frequency"
+                assert dialog.ignore_names.isChecked()
+                assert dialog.single_character_filter.currentData() == "kana"
                 assert dialog.story_group.isChecked() != enabled
                 dialog.story_group.setChecked(enabled)
                 for key, value in destinations.items():
@@ -208,6 +224,7 @@ def run_smoke(archive, directory):
                 report = dialog.findChild(QTextBrowser).toPlainText()
                 assert "1. 猫 — 2" in report and "犬" not in report and "全て" not in report
                 assert "すべて" not in report and "いぬ" not in report
+                assert all(word not in report for word in ("和栗", "薫子", "あ", "くい", "くん"))
                 assert col.get_card(cid).due == due
                 reports.append(report)
             except Exception as error:
@@ -279,6 +296,9 @@ def run_smoke(archive, directory):
             highlighted = col.get_note(learned.id)["am-highlighted"]
             assert '<span morph-status="known"><ruby>全<rt>すべ</rt></ruby>て</span>' in highlighted
             assert "<ruby>何<b>度</b><rt>なんど</rt></ruby>か" in highlighted
+            assert "<ruby>和栗<rt>わぐり</rt></ruby>" in highlighted
+            unknowns = col.get_note(learned.id)["am-unknown-morphs"].split(", ")
+            assert "猫" in unknowns and not {"和栗", "薫子", "あ", "くい"}.intersection(unknowns)
             assert col.get_note(learned.id)["Expression"] == learned["Expression"]
         if note.id == kanji.id:
             saved = col.get_note(note.id)

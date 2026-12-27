@@ -177,15 +177,16 @@ class BasicMecabController:
         if self._verbose:
             print("mecab cmd:", self._mecab_cmd)
 
-    def run(self, expr: str) -> str:
+    def run(self, expr: str, *, all_morphs: bool = False) -> str:
         """Run MeCab for one expression and return its standard output."""
-        proc = start_mecab_process(self._mecab_cmd)
-        output = communicate_with_mecab(proc, expr, self._mecab_cmd)
+        command = [*self._mecab_cmd, "--all-morphs"] if all_morphs else self._mecab_cmd
+        proc = start_mecab_process(command)
+        output = communicate_with_mecab(proc, expr, command)
         if is_windows_username_error(output):
             raise MecabProcessError("Please ensure your Windows user name contains only English characters.")
         if proc.returncode:
             raise MecabProcessError(
-                f"MeCab exited with status {proc.returncode}. command: {self._mecab_cmd!r}. stderr: {output.stderr}."
+                f"MeCab exited with status {proc.returncode}. command: {command!r}. stderr: {output.stderr}."
             )
         return output.stdout.strip("\r\n")
 

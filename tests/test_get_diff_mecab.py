@@ -96,6 +96,36 @@ def test_mecab_batches_keep_expression_boundaries(controller):
     assert list(controller.translate_many(expressions)) == expected
 
 
+def test_person_names_exclude_suffixes_places_and_unknown_nodes(controller):
+    expr = "和栗薫子さんは東京へ。ABC"
+    tokens = controller.translate(expr)
+    assert [t.word for t in tokens if t.is_person_name] == ["和栗", "薫子"]
+    assert list(controller.translate_many([expr])) == [tokens]
+    assert tokens[-1].headword == "ABC"
+
+
+def test_ignored_names_keep_readings_and_learning_status(controller):
+    from src.get_diff import MorphFilters, get_sentence_difficulty
+
+    options = dict(generate_furigana=True, filters=MorphFilters(ignore_names=True))
+    score, html = get_sentence_difficulty("和栗薫子", [], [], controller, **options)
+    assert score == 1
+    assert html == "<ruby>和栗<rt>わぐり</rt></ruby><ruby>薫子<rt>かおるこ</rt></ruby>"
+    score, html = get_sentence_difficulty("和栗薫子", ["和栗"], ["薫子"], controller, **options)
+    assert score == 11
+    assert 'morph-status="known"' in html and 'morph-status="learning"' in html
+
+
+def test_single_character_filter_preserves_inflected_kanji_stems(controller):
+    from src.get_diff import MorphFilters, get_sentence_difficulty
+
+    score, html = get_sentence_difficulty(
+        "見た", [], [], controller, filters=MorphFilters(single_character_filter="all")
+    )
+    assert score == 101
+    assert html == '<span morph-status="unknown">見</span>た'
+
+
 # ---------------------------------------------------------------------------
 # am-highlighted keeps original markup 1:1
 # ---------------------------------------------------------------------------

@@ -52,7 +52,7 @@ def escape_text(text: str) -> str:
 class MecabController:
     _mecab_args: list[str] = [
         "--node-format=" + Separators.component.join(component for component in COMPONENTS) + Separators.node,
-        "--unk-format=" + COMPONENTS.word + Separators.node,
+        "--unk-format=" + COMPONENTS.word + Separators.component + COMPONENTS.pos_detail + Separators.node,
         "--eos-format=" + Separators.footer,
     ]
     _mecab: BasicMecabController
@@ -83,15 +83,18 @@ class MecabController:
     def _translate(self, expr: str) -> Iterable[MecabParsedToken]:
         return self._parse(self._mecab.run(escape_text(expr)))
 
-    def translate_many(self, expressions: Iterable[str]) -> Iterable[Sequence[MecabParsedToken]]:
-        """Analyze independent expressions in batches, preserving input order."""
+    def translate_many(
+        self, expressions: Iterable[str], *, all_morphs: bool = False,
+    ) -> Iterable[Sequence[MecabParsedToken]]:
+        """Analyze in batches. Alternative nodes are not a sentence for contextual corrections."""
+        parse = self._parse_tokens if all_morphs else self._parse
         for batch in batched(expressions, 256):
-            output = self._mecab.run("\n".join(map(escape_text, batch)))
+            output = self._mecab.run("\n".join(map(escape_text, batch)), all_morphs=all_morphs)
             sections = output.split(Separators.footer)
             if len(sections) != len(batch) + 1 or sections[-1]:
                 raise MecabProcessError("MeCab returned an unexpected number of analyses.")
             for section in sections[:-1]:
-                yield tuple(self._parse(section))
+                yield tuple(parse(section))
 
     def _parse(self, output: str) -> Iterable[MecabParsedToken]:
         for token in replace_mistakes(self._parse_tokens(output)):
@@ -108,12 +111,16 @@ class MecabController:
             if section == Separators.footer:
                 break
             components = section.split(Separators.component)
-            try:
+            # Keep accepting the previous five-field format and surface-only unknowns.
+            pos_detail = components.pop() if len(components) in (2, 6) else ""
+            if len(components) == 5:
                 word, headword, katakana_reading, part_of_speech, inflection = components
-            except ValueError:
+            elif len(components) == 1:
                 # unknown to mecab, gave the same word back
-                word, headword, katakana_reading = components * 3
+                word = headword = katakana_reading = components[0]
                 part_of_speech, inflection = None, None
+            else:
+                raise MecabProcessError("MeCab returned an unexpected token format.")
 
             if is_kana_str(word) or to_katakana(word) == to_katakana(katakana_reading):
                 katakana_reading = None
@@ -124,6 +131,7 @@ class MecabController:
                 katakana_reading=(katakana_reading or None),
                 part_of_speech=PartOfSpeech(part_of_speech or None),
                 inflection_type=Inflection(inflection or None),
+                pos_detail=pos_detail,
             )
 
     def reading(self, expr: str) -> str:

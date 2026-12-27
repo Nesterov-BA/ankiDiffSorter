@@ -2,8 +2,8 @@
 
 | Input | Format and selection | Role |
 | --- | --- | --- |
-| Mining deck | Anki note field strings resolved from cards. Review searches supply interval evidence, and distinct source notes in the configured deck tree supply counts. | Local familiarity, word frequency in sentences and character frequency in word fields. Vocabulary coverage follows the user's selection and deliberate or accidental duplicate notes. |
-| [Bundled system dictionary](src/mecab_controller/support/) | Compiled MeCab IPADIC files `sys.dic`, `unk.dic`, `char.bin`, `matrix.bin`, with `dicrc`. | Morphological segmentation, lemma, POS and reading data. |
+| Mining deck | Anki note field strings resolved from cards. Review searches supply interval evidence. Word counts use distinct sentence fields across the deck tree. Kanji counts use distinct source notes. | Local familiarity, word frequency in sentences and character frequency in word fields. Vocabulary coverage follows the user's selection and deliberate or accidental duplicate notes. |
+| [Bundled system dictionary](src/mecab_controller/support/) | Compiled MeCab IPADIC files `sys.dic`, `unk.dic`, `char.bin`, `matrix.bin`, with `dicrc`. | Morphological segmentation, lemma, POS and reading data. IPADIC fields 1 and 2 (zero-based) identify personal names. |
 | [Bundled user dictionary](src/mecab_controller/support/user_dic.dic) | Compiled `user_dic.dic` passed explicitly using `--userdic`. Bundled notice names EDICT as its source. | Additional lexical entries for MeCab. |
 | Optional system dictionaries | [Finder](src/mecab_controller/basic_mecab_controller.py) checks for MeCab IPADIC NEologd directories first, then IPADIC directories, under fixed Linux and Homebrew paths. First existing directory wins. Otherwise it uses the bundled support directory. | Can change tokenization and score across machines. The bundled user dictionary is still passed, which may cause a compatibility error for some combinations. |
 

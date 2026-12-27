@@ -1,0 +1,18 @@
+{{~#*inline "word-auto-kana"}}
+    {{~set "useKana" false~}}
+    {{~#each definition.definitionTags~}}
+        {{~#if (op "===" name "uk")~}}{{~set "useKana" true~}}{{~/if~}}
+    {{~/each~}}
+    {{~#each definition.definitions~}}
+        {{~#each definitionTags~}}
+            {{~#if (op "===" name "uk")~}}{{~set "useKana" true~}}{{~/if~}}
+        {{~/each~}}
+    {{~/each~}}
+    {{~#if (op "===" definition.rawSource definition.reading)~}}{{~set "useKana" true~}}{{~/if~}}
+    {{~#if (op "===" definition.sourceTerm definition.reading)~}}{{~set "useKana" true~}}{{~/if~}}
+    {{~#if (op "&&" (op "!" merge) (op "&&" definition.reading (get "useKana")))~}}
+        {{~definition.reading~}}
+    {{~else~}}
+        {{~> expression~}}
+    {{~/if~}}
+{{/inline}}

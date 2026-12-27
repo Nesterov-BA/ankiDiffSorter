@@ -10,13 +10,33 @@ An Anki desktop add-on that assigns new-card positions for Japanese study. Open 
 Open **Tools → Anki Difficulty Sorter → Settings… → Sort by**. Save the choice and run **Sort sentences** (formerly **Difficulty based reorder**). Changing the setting alone leaves the collection untouched.
 
 - **Sentence difficulty** (default) puts lower scores first.
-- **Word frequency in sentences** puts the most frequent target words first. Use dictionary forms in **Word field**. The sorter counts matching MeCab headwords in **Sentence field** across this deck and its subdecks, including review notes. For example, `食べた` and `食べます` each count toward `食べる`. Repeated words count each time. Multiple cards from one note contribute the sentence once.
+- **Word frequency in sentences** puts the most frequent target words first. Use dictionary forms in **Word field**. The sorter counts matching MeCab headwords in **Sentence field** across this deck and its subdecks, including review notes. For example, `食べた` and `食べます` each count toward `食べる`. The sorter counts each distinct sentence field once across all notes and subdecks, both for ranking and for the missing-word report. If five notes share a sentence containing `犬` three times, it contributes three hits. Every note still supplies its own target word.
 
-The preview shows **Word** and **Count** for changed positions. Sorting and the missing-word report use the same matching rules. Exact spellings take priority. For a different spelling, the sorter compares dictionary readings and parts of speech across hiragana, katakana and kanji. For example, a card for `泳ぐ` can now count `およいだ`. This can change positions on the next frequency sort. Difficulty scores and source fields stay unchanged.
+The preview shows **Word** and **Count** for changed positions. Sorting and the missing-word report use the same matching rules. Exact spellings take priority. For kana spellings, the sorter checks the [reading saved on the note](#yomitan-readings) before guessing from the dictionary. For unannotated entries, it compares dictionary readings and parts of speech across hiragana, katakana and kanji. For example, a card for `泳ぐ` can now count `およいだ`. This can change positions on the next frequency sort. Difficulty scores and source fields stay unchanged.
 
 If multiple spellings in the deck could match a reading, the sorter leaves that occurrence out of individual counts and the missing-word list. It keeps distinct kanji spellings separate. MeCab can split a phrase or give a word an unexpected reading. Unmatched targets go last. Ties use spelling, then note ID.
 
 After frequency sorting, a copyable report lists up to ten frequent Japanese words missing from the configured **Word field**, with occurrence counts. The check covers all notes in the selected deck and subdecks, including words on new, review, suspended and buried cards. The report skips particles, auxiliary verbs, punctuation and isolated marks such as `ー`. Run **Sort sentences** again to see the list even when the order is already up to date. The report creates no cards.
+
+### Yomitan readings
+
+When the word field is `Word`, frequency sorting automatically looks for a complete reading in `WordReadingHiragana`, then `WordReading`, then furigana in `Word` itself. For a custom word field, the same suffixes apply. The sorter accepts kana, bracket readings and simple HTML ruby. These optional inputs are read-only.
+
+For a deck entry `君` with the reading `くん`, a sentence containing `田中くん` contributes a hit. If the note instead specifies `きみ`, the dictionary still lists `くん` as a possible reading. That possibility keeps it off the missing-word list without assigning that occurrence to the card. Other possible readings can hide unrelated homophones. Difficulty scoring is unchanged.
+
+**Optional Yomitan setup for future notes.** Use Alt+R to add a reading manually. For automatic selection, copy your current [Yomitan Anki templates](https://yomitan.wiki/anki/) before editing. In **Anki → Customize handlebars templates**, insert [this partial](examples/yomitan-word.handlebars) immediately before the final `{{~> (lookup . "marker") ~}}` line. In **Configure Anki card format → Terms**, set only `Word` to `{word-auto-kana}`. Keep the separate reading and duplicate-key fields. Test the output in Yomitan before mining.
+
+The partial uses the reading if the original or deinflected lookup matches it or any definition supplies the `uk` tag. The tag is dictionary-specific and can apply to only one sense. Merged entries and entries without a reading use the standard expression. To undo, restore your previous field marker and templates. This optional example is separate from the Anki archive.
+
+### Filter unknown words and suggestions
+
+Open **Tools → Anki Difficulty Sorter → Settings…**. Under **Vocabulary and sentences**, enable **Ignore personal names** to exclude given names and surnames identified by MeCab. Names that the dictionary misses may still appear. For **Single-character morphs**, choose one of the following options.
+
+- **Keep all** leaves short words eligible.
+- **Ignore kana only** skips single kana tokens like `く` or `あ` while keeping words like `人` and `犬`.
+- **Ignore all, including kanji** also skips single-character dictionary forms like `人`. The stem `見` in `見た` still represents the longer verb `見る`.
+
+Both filters are off by default. Save and run **Sort sentences** to preview the changes. Filtered words lose the unknown-word penalty and disappear from unknown highlighting, `am-unknown-morphs` and the missing-word report. This can change difficulty scores and difficulty-based positions. The full token list, readings, known and learning status, and frequency counts for existing cards are preserved. No card is automatically marked learned or skipped.
 
 ### Generate furigana from plain sentences
 

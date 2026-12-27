@@ -21,6 +21,7 @@ class MecabAnalysis(typing.NamedTuple):
     katakana_reading: str
     part_of_speech: str
     inflection_type: str
+    pos_detail: str
 
 
 COMPONENTS: typing.Final[MecabAnalysis] = MecabAnalysis(
@@ -29,6 +30,7 @@ COMPONENTS: typing.Final[MecabAnalysis] = MecabAnalysis(
     katakana_reading="%f[7]",
     part_of_speech="%f[0]",
     inflection_type="%f[5]",
+    pos_detail="%f[1],%f[2]",
 )
 
 
@@ -111,6 +113,12 @@ class MecabParsedToken:
     katakana_reading: str | None  # inflected reading
     part_of_speech: PartOfSpeech
     inflection_type: Inflection
+    pos_detail: str = ""
+
+    @property
+    def is_person_name(self) -> bool:
+        # IPADIC also marks honorific suffixes as 人名, but not as proper nouns.
+        return self.pos_detail == "固有名詞,人名"
 
 
 assert tuple(field.name for field in dataclasses.fields(MecabParsedToken)) == tuple(type(COMPONENTS).__annotations__)

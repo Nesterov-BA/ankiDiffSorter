@@ -171,6 +171,97 @@ def test_word_frequency_uses_sentence_headwords_and_preserves_fields(collection,
     assert all(col.get_note(note.id).fields == note.fields for note in notes)
 
 
+def test_frequency_counts_duplicate_sentences_once_but_keeps_repeated_words(collection, controller):
+    col = collection
+    deck = col.decks.id("Mining")
+    child = col.decks.id("Mining::Child")
+    sentence = "犬、犬、犬、猫、猫、鳥。"
+    dog = add_note(col, deck, MINING_FIELDS, {"Word": "犬", "Sentence": sentence})
+    bird = add_note(col, child, MINING_FIELDS, {"Word": "鳥", "Sentence": sentence})
+    marked = add_note(col, child, MINING_FIELDS, {
+        "Word": "山", "Sentence": " 犬[いぬ]、<b>犬</b>、犬、<ruby>猫<rt>ねこ</rt></ruby>、猫、鳥。 ",
+    })
+    other = add_note(col, deck, MINING_FIELDS, {"Word": "川", "Sentence": "鳥、鳥、鳥。"})
+    for note in (marked, other):
+        card = note.cards()[0]
+        card.type = card.queue = 2
+        col.update_card(card)
+    args = ("Mining", "Sentence", [], [])
+    plan = get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    assert plan.fields == get_diff.plan_sentences(*args).fields
+    assert [(p.word, p.frequency, p.after) for p in plan.positions] == [("鳥", 4, 1), ("犬", 3, 2)]
+    assert plan.missing_words == [("猫", 2)]
+    get_diff.apply_plan(col, "Sort sentences", plan)
+    assert [note.cards()[0].due for note in (bird, dog)] == [1, 2]
+    assert "犬[いぬ]" in col.get_note(marked.id)["am-highlighted"]
+    repeated = get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    assert not repeated.positions and not repeated.fields
+    assert repeated.missing_words == plan.missing_words
+    col.undo()
+    assert [note.cards()[0].due for note in (bird, dog)] == [2, 1]
+    assert all(col.get_note(n.id).fields == n.fields for n in (dog, bird, marked, other))
+
+
+def test_frequency_keeps_distinct_sentences_with_identical_headwords(collection, controller):
+    deck = collection.decks.id("Mining")
+    add_note(collection, deck, MINING_FIELDS, {"Word": "犬", "Sentence": "走る。"})
+    add_note(collection, deck, MINING_FIELDS, {"Word": "猫", "Sentence": "走れ。"})
+    plan = get_diff.plan_sentences("Mining", "Sentence", [], [], sentence_sort="word_frequency")
+    assert plan.missing_words == [("走る", 2)]
+
+
+@pytest.mark.parametrize("names, single, unknowns", [
+    (False, "off", {"あ", "くい", "人", "和栗", "東京", "薫子"}),
+    (True, "off", {"あ", "くい", "人", "東京"}),
+    (False, "kana", {"人", "和栗", "東京", "薫子"}),
+    (True, "kana", {"人", "東京"}),
+    (True, "all", {"東京"}),
+])
+def test_morph_filters_on_unknowns_and_suggestions(collection, controller, names, single, unknowns):
+    col = collection
+    deck = col.decks.id("Mining")
+    note = add_note(col, deck, MINING_FIELDS, {
+        "Word": "犬", "Sentence": "和栗薫子、く、あ、人、東京", "Comment": "original",
+    })
+    args = ("Mining", "Sentence", [], [])
+    filters = get_diff.MorphFilters(ignore_names=names, single_character_filter=single)
+    difficulty = get_diff.plan_sentences(*args, filters=filters)
+    frequency = get_diff.plan_sentences(*args, sentence_sort="word_frequency", filters=filters)
+    assert frequency.fields == difficulty.fields
+    assert frequency.missing_words == [(word, 1) for word in sorted(unknowns)]
+    get_diff.apply_plan(col, "Sort sentences", difficulty)
+    saved = col.get_note(note.id)
+    assert set(saved["am-unknown-morphs"].split(", ")) == unknowns
+    assert saved["am-highlighted"].count('morph-status="unknown"') == len(unknowns)
+    assert saved["am-all-morphs"] == "和栗, 薫子, 、, くい, 、, あ, 、, 人, 、, 東京"
+    assert saved["Sentence"] == note["Sentence"]
+    assert saved.cards()[0].due == int(saved["Comment"])
+    col.undo()
+    assert col.get_note(note.id).fields == note.fields
+
+
+def test_morph_filters_preserve_existing_target_frequencies(collection, controller):
+    deck = collection.decks.id("Mining")
+    add_note(collection, deck, MINING_FIELDS, {"Word": "人", "Sentence": "和栗、和栗、人"})
+    add_note(collection, deck, MINING_FIELDS, {"Word": "和栗", "Sentence": "あ"})
+    args = ("Mining", "Sentence", [], [])
+    original = get_diff.plan_sentences(*args, sentence_sort="word_frequency")
+    filtered = get_diff.plan_sentences(
+        *args, sentence_sort="word_frequency", filters=get_diff.MorphFilters(True, "all")
+    )
+    assert filtered.positions == original.positions
+    assert [(p.word, p.frequency) for p in filtered.positions] == [("和栗", 2), ("人", 1)]
+    assert original.missing_words == [("あ", 1)]
+    assert not filtered.missing_words
+
+
+def test_invalid_morph_filters_are_rejected():
+    with pytest.raises(ValueError, match="ignore_names"):
+        get_diff.MorphFilters(ignore_names="false")
+    with pytest.raises(ValueError, match="single_character_filter"):
+        get_diff.MorphFilters(single_character_filter="invalid")
+
+
 def test_missing_words_exclude_all_scoped_targets_and_grammar(collection, controller):
     col = collection
     deck = col.decks.id("Mining")
@@ -263,6 +354,50 @@ def test_frequency_exact_matches_and_ambiguous_readings(controller):
     counts, missing = get_diff._word_frequencies(occurrences, {"橋", "箸", "はし"}, controller)
     assert counts == {"橋": 2, "箸": 3, "はし": 4}
     assert not missing
+
+
+def test_yomitan_readings_in_frequency_order_and_report(collection, controller):
+    deck = collection.decks.id("Mining")
+    fields = (*MINING_FIELDS, "WordReading", "WordReadingHiragana")
+    notes = []
+    for word, reading, hiragana, sentence in (
+        ("君", "君[きみ]", "くん", "田中くん、田中くん、よく、なん、ただ"),
+        ("良く", "良[よ]く", "", "あなた"),
+        ("何", "", "なん", ""),
+        ("只", "<ruby>只<rt>ただ</rt></ruby>", "", ""),
+    ):
+        note = add_note(collection, deck, fields, {
+            "Word": word, "WordReading": reading, "WordReadingHiragana": hiragana, "Sentence": sentence,
+        })
+        card = note.cards()[0]
+        card.due = 100
+        collection.update_card(card)
+        notes.append(note)
+    args = ("Mining", "Sentence", [], [])
+    options = dict(sentence_sort="word_frequency", filters=get_diff.MorphFilters(ignore_names=True))
+    plan = get_diff.plan_sentences(*args, **options)
+    assert [(p.word, p.frequency) for p in plan.positions] == [("君", 2), ("何", 1), ("只", 1), ("良く", 1)]
+    assert plan.missing_words == [("あなた", 1)]
+    get_diff.apply_plan(collection, "Sort sentences", plan)
+    for note in notes:
+        saved = collection.get_note(note.id)
+        assert saved.fields[-2:] == note.fields[-2:]
+    assert not get_diff.plan_sentences(*args, **options).positions
+    collection.undo()
+    assert all(n.cards()[0].due == 100 for n in notes)
+
+
+def test_secondary_readings_only_screen_whole_word_suggestions(controller):
+    from collections import Counter
+    from src.mecab_controller.basic_types import PartOfSpeech
+
+    noun = PartOfSpeech.noun
+    occurrences = Counter({("くん", noun): 8, ("なん", noun): 6, ("あか", noun): 2, ("君", noun): 1})
+    counts, missing = get_diff._word_frequencies(
+        occurrences, {"君", "何", "赤猫"}, controller, note_readings={"君": {"キミ"}, "何": {"ナニ"}},
+    )
+    assert counts == {"君": 1}
+    assert missing == [("あか", 2)]
 
 
 def test_missing_words_limit_and_tie_order(collection, controller):

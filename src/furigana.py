@@ -25,7 +25,9 @@ This module deliberately does not depend on anki or mecab_controller.
 from __future__ import annotations
 
 import re
+from html import unescape
 from typing import NamedTuple
+from unicodedata import normalize
 
 # Hiragana + katakana ranges used to decide whether text inside [] is a reading.
 _HIRAGANA = "\u3040-\u309F"
@@ -167,19 +169,19 @@ class AnnotatedText:
             # square-bracket reading directly following a base char, e.g.
             # 犬[いぬ], 食[た]べた. Content must look like a reading.
             if ch == "[":
-                close = text.find("]", i + 1)
-                if close != -1:
-                    content = text[i + 1 : close]
+                bracket_end = text.find("]", i + 1)
+                if bracket_end != -1:
+                    content = text[i + 1 : bracket_end]
                     if (plain_chars and is_kana_only(content)
                             and _INLINE_ENDS_RE.fullmatch(text, orig_idx[-1] + 1, i)):
                         # A single reading can cover several tokens, including
                         # formatted compounds such as 東京<b>大学</b>[とうきょうだいがく].
-                        end_after[-1] = close + 1
+                        end_after[-1] = bracket_end + 1
                         pos = len(plain_chars) - 1
                         while pos >= 0 and pos not in self._bracketed and _KANJI.fullmatch(plain_chars[pos]):
                             self._bracketed.add(pos)
                             pos -= 1
-                        i = close + 1
+                        i = bracket_end + 1
                         continue
 
             # any other html tag: drop the markup, keep the text (mecab's
@@ -263,6 +265,30 @@ def strip_furigana(text: str) -> str:
     return AnnotatedText(text).plain
 
 
+def word_reading(text: str, word: str) -> str | None:
+    """Read a kana field or the complete reading of an annotated vocabulary entry."""
+    def compact(value: str) -> str:
+        return "".join(normalize("NFKC", unescape(value)).split())
+
+    base = compact(strip_furigana(text))
+    if is_kana_only(base):
+        return base
+    if base != compact(word):
+        return None
+
+    # Keep okurigana outside the annotated base. Reject incomplete readings
+    # instead of using a kana substring from a longer expression.
+    def ruby_reading(match: re.Match[str]) -> str:
+        readings = re.findall(r"<rt\b[^>]*>(.*?)</rt\s*>", match[1], re.I | re.S)
+        return "".join(readings) if readings else match[1]
+
+    reading = re.sub(r"<ruby\b[^>]*>(.*?)</ruby\s*>", ruby_reading, text, flags=re.I | re.S)
+    reading = _ANY_TAG_RE.sub("", reading)
+    reading = re.sub(r"[\u4e00-\u9fff々][\u4e00-\u9fff々ぁ-ゖァ-ヺー]*\[([^\]]+)\]", r"\1", reading)
+    reading = compact(reading)
+    return reading if is_kana_only(reading) else None
+
+
 _STATUS_RANK = {"known": 0, "learning": 1, "unknown": 2}
 
 
@@ -270,7 +296,7 @@ def _worst_status(segments: list[tuple[int, int, str | None]]) -> str | None:
     ranked = [seg for seg in segments if seg[2] is not None]
     if not ranked:
         return None
-    return max(ranked, key=lambda seg: _STATUS_RANK.get(seg[2], 0))[2]
+    return max(ranked, key=lambda seg: _STATUS_RANK.get(seg[2] or "", 0))[2]
 
 
 def _resolve_overlaps(

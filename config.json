@@ -3,6 +3,8 @@
     "word_field": "Word",
     "sentence_field": "SentenceReading",
     "sentence_sort": "difficulty",
+    "ignore_names": false,
+    "single_character_filter": "off",
     "generate_furigana": false,
     "kanji_deck": "Kanji",
     "kanji_field": "Kanji",

@@ -3,6 +3,7 @@ from aqt.qt import QAction, QDialog, qconnect
 from aqt.utils import showInfo, showText, tooltip
 
 from .src.get_diff import (
+    MorphFilters,
     SENTENCE_OUTPUT_FIELDS,
     apply_plan,
     plan_sentences,
@@ -24,6 +25,8 @@ def get_config():
             "word_field": "Word",
             "sentence_field": "SentenceReading",
             "sentence_sort": "difficulty",
+            "ignore_names": False,
+            "single_character_filter": "off",
             "generate_furigana": False,
             "kanji_deck": "Kanji",
             "kanji_field": "Kanji",
@@ -99,6 +102,10 @@ def _reorder_sentences(config):
         mature_list=get_mature_words(deck_name, word_field),
         young_list=get_young_words(deck_name, word_field),
         sentence_sort=config.get("sentence_sort", "difficulty"),
+        filters=MorphFilters(
+            ignore_names=config.get("ignore_names", False),
+            single_character_filter=config.get("single_character_filter", "off"),
+        ),
         word_field=word_field,
         generate_furigana=config.get("generate_furigana", False),
     )

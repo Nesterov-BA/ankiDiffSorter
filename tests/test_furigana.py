@@ -6,7 +6,21 @@ import re
 
 import pytest
 
-from src.furigana import AnnotatedText, is_kana_only, strip_furigana
+from src.furigana import AnnotatedText, is_kana_only, strip_furigana, word_reading
+
+
+@pytest.mark.parametrize("text, word, expected", [
+    ("<b>ｸﾝ</b>", "君", "クン"),
+    ("君[くん]", "君", "くん"),
+    ("<ruby>君<rt>くん</rt></ruby>", "君", "くん"),
+    ("<b>良</b>[よ]く", "良く", "よく"),
+    (" 取[と]り 戻[もど]す", "取り戻す", "とりもどす"),
+    ("お茶[ちゃ]", "お茶", "おちゃ"),
+    ("君[くん]たち", "君", None),
+    ("取り 戻[もど]す", "取り戻す", None),
+])
+def test_word_reading_requires_complete_values(text, word, expected):
+    assert word_reading(text, word) == expected
 
 # ---------------------------------------------------------------------------
 # is_kana_only
