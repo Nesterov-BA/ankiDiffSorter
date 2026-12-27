@@ -9,11 +9,13 @@ from aqt.qt import (
     QFormLayout,
     QGroupBox,
     QLabel,
+    QTabWidget,
+    QWidget,
     QVBoxLayout,
     qconnect,
 )
 
-from .get_diff import SENTENCE_OUTPUT_FIELDS, kanji_story_fields
+from .get_diff import SENTENCE_OUTPUT_FIELDS, kanji_output_fields
 from .stories import STORY_FIELD_ALIASES, STORY_KEYS
 
 
@@ -25,6 +27,9 @@ def sentence_sort_options() -> dict[str, str]:
     return {
         "difficulty": label("Sentence difficulty", "По сложности предложения"),
         "word_frequency": label("Word frequency in sentences", "По частотности слова в предложениях"),
+        "combined": label("1T first, then frequency", "Сначала 1T, затем по частотности"),
+        "known_kanji": label("Familiar kanji first", "Сначала знакомые кандзи"),
+        "dynamic": label("Dynamic 1T", "Динамическая 1T"),
     }
 
 
@@ -37,8 +42,15 @@ class SettingsDialog(QDialog):
         self.controls = {}
         self.deck_ids = {d.name: d.id for d in col.decks.all_names_and_ids(include_filtered=False)}
         layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+        sentences, kanji = QWidget(), QWidget()
+        tabs.addTab(sentences, label("Sentences", "Предложения"))
+        tabs.addTab(kanji, label("Kanji", "Кандзи"))
+        sentence_layout = QVBoxLayout(sentences)
+        kanji_layout = QVBoxLayout(kanji)
         self.mining_deck, self.word, self.sentence = self._section(
-            layout, label("Vocabulary and sentences", "Слова и предложения"), config,
+            sentence_layout, label("Vocabulary and sentences", "Слова и предложения"), config,
             "deck_name", [
                 ("word_field", label("Word field", "Поле слова")),
                 ("sentence_field", label("Sentence field", "Поле предложения")),
@@ -60,15 +72,29 @@ class SettingsDialog(QDialog):
             field = QComboBox()
             self.story_controls[key] = field
             story_form.addRow(label(f"{source} field", f"Поле {source}"), field)
-        self.kanji_deck, self.kanji = self._section(
-            layout, label("Kanji cards", "Карточки кандзи"), config,
-            "kanji_deck", [("kanji_field", label("Kanji field", "Поле кандзи"))],
+        self.kanji_deck, self.kanji, self.examples = self._section(
+            kanji_layout, label("Kanji cards", "Карточки кандзи"), config,
+            "kanji_deck", [
+                ("kanji_field", label("Kanji field", "Поле кандзи")),
+                ("examples_field", label("Examples field", "Поле примеров")),
+            ],
             refresh_stories=True,
         )
-        layout.addWidget(self.story_group)
+        self.examples.lineEdit().setClearButtonEnabled(True)
+        self.examples.lineEdit().setPlaceholderText(label("Disabled", "Отключено"))
+        self.examples.setToolTip(label(
+            "Fill empty fields and refresh lightgreen examples with up to five words. Clear to disable.",
+            "До пяти слов на кандзи. Заполняет пустые поля и обновляет примеры в формате lightgreen. "
+            "Очистите название поля, чтобы отключить.",
+        ))
+        self.example_order.setEnabled(bool(self.examples.currentText()))
+        qconnect(self.examples.currentTextChanged, lambda text: self.example_order.setEnabled(bool(text)))
+        kanji_layout.addWidget(self.story_group)
+        kanji_layout.addStretch()
+        sentence_layout.addStretch()
         hint = QLabel(label(
-            "Both decks include their subdecks. Kanji frequency is counted from the word field above.",
-            "Обе колоды включают подколоды. Частота кандзи считается по выбранному выше полю слова.",
+            "Both decks include their subdecks. Kanji frequency is counted from the word field on the Sentences tab.",
+            "Обе колоды включают подколоды. Частота кандзи считается по полю слова на вкладке «Предложения».",
         ))
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -102,7 +128,7 @@ class SettingsDialog(QDialog):
             field = QComboBox()
             field.setEditable(True)
             field.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            value = config.get(key)
+            value = config.get(key, "Examples" if key == "examples_field" else "")
             field.setEditText(value if isinstance(value, str) else "")
             self.controls[key] = field
             form.addRow(caption, field)
@@ -114,12 +140,25 @@ class SettingsDialog(QDialog):
                 self.sentence_sort.addItem(caption, mode)
             saved_mode = config.get("sentence_sort", "difficulty")
             self.sentence_sort.setCurrentIndex(self.sentence_sort.findData(saved_mode))
-            self.sentence_sort.setToolTip(label(
-                "Each distinct sentence counts once across the deck and subdecks. Repeated words still count.",
-                "Одинаковые предложения в колоде и подколодах учитываются один раз. "
-                "Повторы слова внутри предложения считаются каждый раз.",
-            ))
             form.addRow(label("Sort by", "Сортировка"), self.sentence_sort)
+            descriptions = {
+                "difficulty": label("Lower sentence scores come first.", "Сначала предложения с меньшей сложностью."),
+                "word_frequency": label("Each sentence counts once. Repeated words still count.",
+                                        "Каждое предложение учитывается один раз. Повторы слов считаются."),
+                "combined": label("Prioritize sentences where only the target word is unknown.",
+                                  "Сначала предложения, где незнакомо только изучаемое слово."),
+                "known_kanji": label("Fewer unfamiliar kanji in the word, then 1T and frequency.",
+                                     "Меньше незнакомых кандзи в слове, затем 1T и частотность."),
+                "dynamic": label("Prefer 1T words that turn more two-unknown sentences into 1T. Recalculate after each choice.",
+                                 "Среди 1T выбирает слово, которое даст больше новых 1T. После каждого выбора пересчитывает очередь."),
+            }
+            hint = QLabel()
+            hint.setWordWrap(True)
+            def describe_order():
+                hint.setText(descriptions.get(self.sentence_sort.currentData(), ""))
+            qconnect(self.sentence_sort.currentIndexChanged, describe_order)
+            describe_order()
+            form.addRow(hint)
             self.generate_furigana = QCheckBox(label(
                 "Generate furigana with MeCab in am-highlighted",
                 "Генерировать фуригану через MeCab в am-highlighted",
@@ -155,6 +194,17 @@ class SettingsDialog(QDialog):
                 "Фильтр каны сохраняет слова из одного кандзи, например 人.",
             ))
             form.addRow(label("Single-character morphs", "Односимвольные морфемы"), self.single_character_filter)
+
+        else:
+            self.example_order = QComboBox()
+            for key, caption in (
+                ("known_frequency", label("Reviewed words, then frequency", "Сначала изученные, затем по частотности")),
+                ("frequency", label("Word frequency in sentences", "По частотности в предложениях")),
+                ("added", label("Order added", "По порядку добавления")),
+            ):
+                self.example_order.addItem(caption, key)
+            self.example_order.setCurrentIndex(self.example_order.findData(config.get("example_order", "known_frequency")))
+            form.addRow(label("Example order", "Порядок примеров"), self.example_order)
 
         def refresh(deck_name):
             names = set()
@@ -207,12 +257,17 @@ class SettingsDialog(QDialog):
             **{key: control.currentData() for key, control in self.story_controls.items()},
             "stories_enabled": self.story_group.isChecked(),
             "sentence_sort": self.sentence_sort.currentData(),
+            "example_order": self.example_order.currentData(),
             "ignore_names": self.ignore_names.isChecked(),
             "single_character_filter": self.single_character_filter.currentData(),
             "generate_furigana": self.generate_furigana.isChecked(),
         }
 
     def accept(self):
+        if self.example_order.currentIndex() < 0:
+            self.error.setText(label("Choose an example order.", "Выберите порядок примеров."))
+            self.error.show()
+            return
         if self.single_character_filter.currentIndex() < 0:
             self.error.setText(label("Choose a single-character filter.", "Выберите фильтр односимвольных морфем."))
             self.error.show()
@@ -224,6 +279,8 @@ class SettingsDialog(QDialog):
             self.sentence_sort.setFocus()
             return
         for control in self.controls.values():
+            if control is self.examples and not control.currentText():
+                continue
             if not control.currentText().strip():
                 self.error.setText(label("Choose a deck and enter each field name.",
                                          "Выберите колоды и укажите названия полей."))
@@ -244,11 +301,11 @@ class SettingsDialog(QDialog):
                 field.setFocus()
                 return
         try:
-            kanji_story_fields(self.word.currentText(), self.kanji.currentText(), self.values())
+            kanji_output_fields(self.word.currentText(), self.kanji.currentText(), self.values())
         except ValueError as error:
             self.error.setText(label(
                 str(error),
-                "Выберите разные поля для RTK и Koohii. Нельзя использовать входные поля, "
+                "Выберите разные поля для примеров, RTK и Koohii. Нельзя использовать входные поля, "
                 "Keyword, Frequency и поля результатов сортировки предложений.",
             ))
             self.error.show()

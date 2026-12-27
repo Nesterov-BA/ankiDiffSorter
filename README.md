@@ -1,22 +1,32 @@
 # Anki Difficulty Sorter
 
-An Anki desktop add-on that assigns new-card positions for Japanese study. Open **Tools → Anki Difficulty Sorter** to run either command or change its settings.
+An Anki desktop add-on that assigns new-card positions for Japanese study. Open **Tools → Anki Difficulty Sorter** to sort cards, view statistics or change settings.
 
 - **Sort sentences** analyzes the configured sentence field with MeCab. It scores the sentence using familiar, learning and unknown headwords. Kana and kanji spellings such as `すべて` and `全て` can match by dictionary reading and part of speech. It writes the score to `Comment` and refreshes the Migaku-style fields `am-highlighted`, `am-all-morphs` and `am-unknown-morphs`.
 - **Sort kanji** ranks kanji by how often they appear in the configured mining word field. Each source note contributes once, including when it has multiple cards. Repeated characters within the field still count. The add-on writes the count to `Frequency` and keeps the existing `Keyword`.
 
 ### Choose the sentence order
 
-Open **Tools → Anki Difficulty Sorter → Settings… → Sort by**. Save the choice and run **Sort sentences** (formerly **Difficulty based reorder**). Changing the setting alone leaves the collection untouched.
+Open **Tools → Anki Difficulty Sorter → Settings… → Sentences → Sort by**. Save the choice and run **Sort sentences** (formerly **Difficulty based reorder**). Changing the setting alone leaves the collection untouched.
 
 - **Sentence difficulty** (default) puts lower scores first.
 - **Word frequency in sentences** puts the most frequent target words first. Use dictionary forms in **Word field**. The sorter counts matching MeCab headwords in **Sentence field** across this deck and its subdecks, including review notes. For example, `食べた` and `食べます` each count toward `食べる`. The sorter counts each distinct sentence field once across all notes and subdecks, both for ranking and for the missing-word report. If five notes share a sentence containing `犬` three times, it contributes three hits. Every note still supplies its own target word.
 
-The preview shows **Word** and **Count** for changed positions. Sorting and the missing-word report use the same matching rules. Exact spellings take priority. For kana spellings, the sorter checks the [reading saved on the note](#yomitan-readings) before guessing from the dictionary. For unannotated entries, it compares dictionary readings and parts of speech across hiragana, katakana and kanji. For example, a card for `泳ぐ` can now count `およいだ`. This can change positions on the next frequency sort. Difficulty scores and source fields stay unchanged.
+- **1T first, then frequency** prioritizes sentences where the target is the only unfamiliar word. Within that group, more frequent targets come first.
+- **Familiar kanji first** counts the distinct unfamiliar kanji in the target word. Words with fewer unfamiliar characters come first, followed by the 1T and frequency rules. Kana-only words have zero unfamiliar kanji.
+- **Dynamic 1T** favors ready 1T cards, especially words that would turn many two-unknown sentences into 1T. After each choice it treats that word as familiar for the rest of the simulation. The preview shows the projected number of unknown words and how many new 1T sentences the selection would create. The simulation changes no review history.
 
-If multiple spellings in the deck could match a reading, the sorter leaves that occurrence out of individual counts and the missing-word list. It keeps distinct kanji spellings separate. MeCab can split a phrase or give a word an unexpected reading. Unmatched targets go last. Ties use spelling, then note ID.
+The four frequency-based orders share the same counts and report. The preview shows **Word** and **Count** for changed positions. Sorting and the missing-word report use the same matching rules. Exact spellings take priority. For kana spellings, the sorter checks the [reading saved on the note](#yomitan-readings) before guessing from the dictionary. For unannotated entries, it compares dictionary readings and parts of speech across hiragana, katakana and kanji. For example, a card for `泳ぐ` can now count `およいだ`. This can change positions on the next frequency sort. Difficulty scores and source fields stay unchanged.
+
+If multiple spellings in the deck could match a reading, the sorter leaves that occurrence out of individual counts and the missing-word list. It keeps distinct kanji spellings separate. MeCab can split a phrase or give a word an unexpected reading. In pure frequency order, unmatched targets go last. Ties use spelling, then note ID.
 
 After frequency sorting, a copyable report lists up to ten frequent Japanese words missing from the configured **Word field**, with occurrence counts. The check covers all notes in the selected deck and subdecks, including words on new, review, suspended and buried cards. The report skips particles, auxiliary verbs, punctuation and isolated marks such as `ー`. Run **Sort sentences** again to see the list even when the order is already up to date. The report creates no cards.
+
+### Statistics
+
+Open **Tools → Anki Difficulty Sorter → Statistics…** to calculate a read-only snapshot of both configured deck trees. The window shows distinct words and kanji on review, word coverage in sentences, kanji coverage in word fields, counts of sentences with zero, one or multiple unknown words, and kanji without examples. Coverage weights repeated occurrences. The example count uses the selected field’s current contents.
+
+For the three new orders and statistics, a spelling is familiar when at least one scoped card has reached review, including young reviews. Sentence statistics and 1T counts use distinct unfamiliar headwords per sentence, skipping particles, auxiliary verbs, symbols and words excluded by your filters. Sentences with no remaining vocabulary are omitted from statistics. These counts can differ from the original difficulty score and highlighted fields, whose rules are unchanged.
 
 ### Yomitan readings
 
@@ -50,9 +60,23 @@ Inline formatting can cover part of a word. For example, `何<b>度</b>か` beco
 
 With the same input, toggling generation only changes the highlighted output. Switching the sentence field can change tokenization and scores if the source text or spacing differs. Check the preview before applying.
 
+### Missing kanji
+
+Run **Sort kanji** and choose **Apply** to see every kanji found in the mining word field that is missing from the kanji deck. The report lists each character once, most frequent first. **Copy kanji only** copies the characters in that order without numbers or separators. If there are no pending changes, the report opens immediately, even for an empty kanji deck.
+
+Both deck selections include subdecks and exclude cards currently in filtered decks. Learning, review, suspended and buried cards count as present. The report creates no cards.
+
+### Kanji examples
+
+In **Settings… → Kanji → Examples field**, choose a destination on your kanji notes. The default is `Examples`. Clear the selection to disable examples. Run **Sort kanji**, inspect **Note fields** and choose **Apply**. Use `{{furigana:Examples}}` in your template to show the readings above the words. Substitute your chosen field name if different.
+
+Each kanji gets up to five distinct words from the vocabulary deck and its subdecks. **Example order** defaults to **Reviewed words, then frequency**. It puts reviewed words first and sorts each group by frequency in distinct sentences. Choose **Word frequency in sentences** to ignore review status or **Order added** for the previous behavior. Ties use ascending note ID. Changing this setting can change which five examples appear the next time you apply **Sort kanji**. The sorter uses `WordReading` for bracketed readings and the first glossary in Yomitan’s `PrimaryDefinition` for meanings. Missing readings or definitions are omitted. Words appear in light green with one example per line.
+
+The sorter fills empty fields and replaces complete lists in the original script’s light green HTML format, including any edits that still match that format. It leaves other layouts and notes without matching vocabulary or a destination field alone. Examples also apply to learned, suspended and buried cards without changing their schedules. **Edit → Undo** restores the previous fields and positions together.
+
 ### Kanji stories
 
-Open **Tools → Anki Difficulty Sorter → Settings…** and select the kanji deck. **Add and format stories when sorting kanji** is on by default. Clear the checkbox to keep sorting by frequency without reading [stories.csv](stories.csv) or changing stories. Your field choices are retained.
+Open **Tools → Anki Difficulty Sorter → Settings… → Kanji** and select the kanji deck. **Add and format stories when sorting kanji** is on by default. Clear the checkbox to keep sorting by frequency without reading [stories.csv](stories.csv) or changing stories. Your field choices are retained.
 
 Choose **RTK field** and **Koohii field** independently from fields in the deck and its subdecks. An explicit choice matches only that exact name. If a note lacks that field, the sorter skips that story. Choose **Automatic** to detect the destination on each note type. The list shows a detected name, **no match**, or **by note type** if several names are present. Save the settings and run **Sort kanji**.
 

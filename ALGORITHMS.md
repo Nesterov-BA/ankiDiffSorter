@@ -70,11 +70,19 @@ position(note) = one-based index among notes with eligible new cards
 
 All eligible siblings share the note's position. Compared with earlier exact-only counts, alternate spellings can raise a word's count and change new-card positions. This has no effect on the difficulty formula, generated fields or scheduling of learned cards. Counts and suggestions stay in memory.
 
-A possible third mode would sort by `(difficulty, −count(word), note_id)` and assign consecutive positions. It would keep easier sentences first and prefer frequent words within each equal score. This is a proposal only.
+## Learning orders and statistics
+
+[Ranking](src/ranking.py) uses the same distinct sentences and word counts. For each sentence, build a set of Japanese headwords after removing symbols, particles, bound auxiliaries and filtered words. Resolve unambiguous aliases to the deck spelling, then subtract vocabulary with a card matching Anki’s `is:review` in the selected tree. A ready 1T note has exactly its own target left. The original difficulty analysis and generated fields remain independent.
+
+- `combined` puts ready 1T notes first, then uses fewer unknown words, descending target frequency, spelling and note ID.
+- `known_kanji` prefixes that order with the number of distinct target kanji lacking a review card in the selected kanji deck tree.
+- `dynamic` chooses a ready 1T note when possible. Within that group, or across the remaining choices when none are ready, maximize the number of distinct two-unknown sentences containing the word. Break ties by fewer remaining unknowns, frequency, spelling and note ID. Remove that target from all affected sentence sets, then update gains for transitions from three unknowns to two and from two to one. Defer additional notes for virtually learned spellings until all other spellings have been selected. An inverted index and priority queue avoid a full scan per selection. Virtual state lasts for one plan.
+
+Statistics use the initial sets. The denominator for word coverage is the number of retained token occurrences across distinct sentences. Kanji coverage uses character occurrences in visible word fields once per source note. Hits require a reviewed spelling or character. The 0/1/2+ distribution counts distinct sentences with at least one retained token. The examples metric counts distinct target kanji without visible examples in any scoped note. Clearing the destination hides that metric.
 
 ## Kanji cards
 
-`sort_kanji_deck_by_mining_freq` extracts unique characters in U+4E00–9FAF from the selected target notes' configured fields. `count_kanji` counts target characters in a stream of source word-field values. Each word-field string is counted once per distinct source **note** with a card in the configured deck tree. Filtered cards are excluded. Character multiplicity is retained. HTML, furigana, alternative spellings and repetitions in those fields are counted as written. CJK extensions and the iteration mark `々` are outside the target regex.
+`plan_kanji` ranks unique characters from eligible new cards. It accepts a single CJK unified or compatibility ideograph (including extensions supported by Python’s Unicode database) or `〇`. The iteration mark `々` is excluded. `_mining_evidence` streams the source word fields. Each word-field string is counted once per distinct source **note** with a card in the configured deck tree. Filtered cards are excluded. Character multiplicity is retained. HTML, furigana, alternative spellings and repetitions in those fields are counted as written.
 
 ```text
 frequency(kanji) = sum over distinct source notes of occurrences(kanji, raw_word_field)
@@ -82,9 +90,13 @@ sort_key(kanji)  = (−frequency(kanji), Unicode code point of kanji)
 rank(kanji)      = one-based index in ascending sort_key order
 ```
 
-The feature is an unnormalized count with unit weight. It measures deck exposure, with biases from note selection and duplicate notes. There is no documented evidence that frequency estimates effort to learn a kanji. Missing word fields give zero contribution. Unseen kanji get frequency zero and fall after positive counts. Ties are resolved by code point, including zero-frequency ties. An empty target produces an early return. A missing input or output field, or a target input other than one bare kanji, fails before writes.
+The feature is an unnormalized count with unit weight. It measures deck exposure, with biases from note selection and duplicate notes. There is no documented evidence that frequency estimates effort to learn a kanji. Missing word fields give zero contribution. Unseen kanji get frequency zero and fall after positive counts. Ties are resolved by code point, including zero-frequency ties. A missing required field or a target input other than one bare kanji on an eligible note fails before writes.
+
+The missing-kanji report compares visible characters from the source word fields against the configured kanji field across all scoped target notes, including learning, review, suspended and buried cards. It removes supported markup, readings and media placeholders, decodes HTML entities and trims whitespace. It uses the same descending count and code point tie-break, with no limit. An empty target deck shows all source kanji. The report stays in memory and requires no writes.
 
 For source notes `日本` (two sibling cards), `日本語` and `本棚`, targets `本`, `日`, `語`, `犬` get counts 3, 2, 1, 0 and ranks 1–4 in that order. With source `日本` alone, `日` and `本` both count one, and `日` ranks first because U+65E5 precedes U+672C.
+
+For [examples](README.md#kanji-examples), the same pass visits distinct source notes in ascending ID order. Each visible word contributes at most once to each matching character’s list. Repeated spellings keep the first entry. With the default `Word` mapping, an empty or missing word can fall back to `Key` for examples only. The default `known_frequency` selects reviewed spellings first, then higher sentence frequency. `frequency` drops the review preference. `added` keeps source order. All three choose up to five distinct spellings after ranking with stable note ID ties. The renderer prefers bracketed readings in the configured word field’s `Reading` companion, then uses available kana readings including `ReadingHiragana` or annotations on the word. The first nonempty `ul[data-sc-content="glossary"]` in `PrimaryDefinition` supplies meanings joined with semicolons. Plain definitions are supported. The renderer escapes text before adding the light green spans and line breaks. The selector retains candidates per character and uses a bounded selection of five rows. Frequency orders additionally tokenize distinct sentence texts in batches and compute the vocabulary counts described above.
 
 The same command looks up [kanji stories](DATASETS.md#kanji-stories) by the configured kanji field. Story availability and text have no effect on counts, ranks or sentence scores.
 
@@ -111,7 +123,7 @@ Let `deck_cards` count eligible-to-read deck-tree rows, `review_hits` count revi
 
 Frequency mode adds a linear pass over the emitted tokens, a set of distinct sentence strings, counts grouped by headword and part of speech, a reading index over scoped vocabulary and an O(n log n) sort of the n notes with eligible cards. Sorting and reporting share dictionary lookups for distinct deck words and unmatched candidate headwords. It does not tokenize sentences a second time.
 
-For kanji, with `source_chars` total source field characters and `target_kanji_count` unique target characters, counting and rank construction cost O(source_chars + target_kanji_count log target_kanji_count), plus target extraction and card/note loads and writes. Memory includes distinct source note IDs, target objects, pending writes and O(target_kanji_count) count and rank data. Source field values are streamed and only relevant characters are counted.
+For kanji, let K be the number of distinct kanji across the source and target decks. Counting and sorting take O(source_chars + K log K) time plus markup parsing, target extraction and collection access. The planner streams source fields and keeps O(K) count and rank data alongside distinct source note IDs, target objects and pending writes.
 
 ## Proposed improvements and hypotheses
 

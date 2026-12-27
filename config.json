@@ -8,6 +8,8 @@
     "generate_furigana": false,
     "kanji_deck": "Kanji",
     "kanji_field": "Kanji",
+    "examples_field": "Examples",
+    "example_order": "known_frequency",
     "stories_enabled": true,
     "rtk_story_field": "",
     "koohii_story_field": ""

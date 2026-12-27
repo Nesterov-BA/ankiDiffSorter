@@ -19,7 +19,7 @@ def run_smoke(archive, directory):
     from anki.lang import set_lang
     from aqt.addons import InstallOk
     from aqt.profiles import ProfileManager
-    from aqt.qt import QDialogButtonBox, QMessageBox, QTabWidget, QTextBrowser, QTimer
+    from aqt.qt import QDialogButtonBox, QMessageBox, QProgressBar, QTabWidget, QTextBrowser, QTimer
 
     set_lang("en_US")
     base = directory / "Anki"
@@ -75,6 +75,8 @@ def run_smoke(archive, directory):
 
     sentence = add_note("Words::Child", {
         "Vocabulary": "犬", "Expression": "すべて", "Comment": "original",
+        "VocabularyReading": "犬[いぬ]",
+        "PrimaryDefinition": '<ul data-sc-content="glossary"><li>dog</li><li>hound</li></ul>',
         "am-highlighted": "", "am-all-morphs": "", "am-unknown-morphs": "",
     })
     new_card = sentence.cards()[0]
@@ -99,6 +101,7 @@ def run_smoke(archive, directory):
     assert "**dog**" in legacy_koohii
     kanji = add_note("Characters::Child", {
         "Character": "犬", "Keyword": "dog", "Frequency": "", "KoohiiStory1": "My story", "Koohii Story 2": "",
+        "My examples": "", "Examples": "unchanged",
         "Book story": "", "Community story": legacy_koohii,
     })
     top_level = {action.text(): action for action in mw.form.menuTools.actions()}
@@ -108,10 +111,11 @@ def run_smoke(archive, directory):
     config["extra"] = "preserved"
     mw.addonManager.writeConfig("ankiDiffSorter", config)
     chosen = dict(deck_name="Words", word_field="Vocabulary", sentence_field="Expression",
-                  kanji_deck="Characters", kanji_field="Character")
+                  kanji_deck="Characters", kanji_field="Character", examples_field="My examples")
     destinations = dict(rtk_story_field="Book story", koohii_story_field="Community story")
     saved_config = config | chosen | destinations | {
         "generate_furigana": True, "ignore_names": True, "single_character_filter": "kana",
+        "example_order": "frequency",
     }
 
     def edit_settings(opener, save):
@@ -123,6 +127,9 @@ def run_smoke(archive, directory):
                 assert isinstance(dialog, addon.SettingsDialog)
                 buttons = dialog.findChild(QDialogButtonBox)
                 assert dialog.values()["deck_name"] == "Mining"
+                assert dialog.examples.currentText() == "Examples"
+                assert dialog.sentence_sort.count() == 5
+                assert dialog.example_order.currentData() == "known_frequency"
                 assert dialog.values()["sentence_sort"] == "difficulty"
                 assert not dialog.ignore_names.isChecked()
                 assert dialog.single_character_filter.currentData() == "off"
@@ -135,6 +142,8 @@ def run_smoke(archive, directory):
                     control = dialog.controls[key]
                     assert control.findText(value) >= 0
                     control.setCurrentText(value)
+                dialog.findChild(QTabWidget).setCurrentIndex(1)
+                dialog.example_order.setCurrentIndex(dialog.example_order.findData("frequency"))
                 assert dialog.story_group.isChecked()
                 assert "KoohiiStory1" in dialog.story_controls["rtk_story_field"].currentText()
                 assert "Koohii Story 2" in dialog.story_controls["koohii_story_field"].currentText()
@@ -146,7 +155,12 @@ def run_smoke(archive, directory):
                 assert "missing in deck" in dialog.story_controls["rtk_story_field"].currentText()
                 dialog.kanji_deck.setCurrentText("Characters")
                 assert dialog.story_controls["rtk_story_field"].currentText() == "Book story"
+                assert dialog.examples.currentText() == "My examples"
                 if save:
+                    dialog.examples.setCurrentText("Book story")
+                    buttons.button(QDialogButtonBox.StandardButton.Save).click()
+                    assert dialog.isVisible() and dialog.error.isVisible()
+                    dialog.examples.setCurrentText("My examples")
                     community = dialog.story_controls["koohii_story_field"]
                     community.setCurrentText("Book story")
                     buttons.button(QDialogButtonBox.StandardButton.Save).click()
@@ -158,6 +172,9 @@ def run_smoke(archive, directory):
                     dialog.sentence.setEditText("Expression")
                     buttons.button(QDialogButtonBox.StandardButton.Save).click()
                 else:
+                    dialog.examples.clearEditText()
+                    assert not dialog.example_order.isEnabled()
+                    assert dialog.values()["examples_field"] == ""
                     dialog.sentence_sort.setCurrentIndex(dialog.sentence_sort.findData("word_frequency"))
                     dialog.story_group.setChecked(False)
                     buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
@@ -178,9 +195,9 @@ def run_smoke(archive, directory):
     assert addon.get_config() == saved_config
     assert col.undo_status().last_step == before_settings
 
-    def select_frequency():
+    def select_order(mode):
         dialog = app.activeModalWidget()
-        dialog.sentence_sort.setCurrentText("Word frequency in sentences")
+        dialog.sentence_sort.setCurrentIndex(dialog.sentence_sort.findData(mode))
         dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
 
     def toggle_stories(enabled):
@@ -214,17 +231,26 @@ def run_smoke(archive, directory):
         old_due = col.get_card(cid).due
         before = col.undo_status().last_step
         errors = []
-        frequency = note.id == sentence.id and saved_config["sentence_sort"] == "word_frequency"
+        mode = saved_config["sentence_sort"]
+        frequency = note.id == sentence.id and mode != "difficulty"
+        has_report = frequency or note.id == kanji.id
         reports = []
 
         def inspect_report():
             dialog = app.activeModalWidget()
             try:
-                assert dialog.windowTitle() == "Word frequency in sentences"
                 report = dialog.findChild(QTextBrowser).toPlainText()
-                assert "1. 猫 — 2" in report and "犬" not in report and "全て" not in report
-                assert "すべて" not in report and "いぬ" not in report
-                assert all(word not in report for word in ("和栗", "薫子", "あ", "くい", "くん"))
+                if note.id == kanji.id:
+                    assert dialog.windowTitle() == "Missing kanji"
+                    assert report.splitlines()[3:] == ["1. 全 — 1", "2. 君 — 1"]
+                    buttons = dialog.findChild(QDialogButtonBox)
+                    next(b for b in buttons.buttons() if b.text() == "Copy kanji only").click()
+                    assert app.clipboard().text() == "全君"
+                else:
+                    assert dialog.windowTitle() == addon.sentence_sort_options()[mode]
+                    assert "1. 猫 — 2" in report and "犬" not in report and "全て" not in report
+                    assert "すべて" not in report and "いぬ" not in report
+                    assert all(word not in report for word in ("和栗", "薫子", "あ", "くい", "くん"))
                 assert col.get_card(cid).due == due
                 reports.append(report)
             except Exception as error:
@@ -242,11 +268,18 @@ def run_smoke(archive, directory):
                 fields = tabs.widget(1).model().rows
                 assert [(row.card_id, row.before, row.after) for row in positions] == [(cid, old_due, due)]
                 if frequency:
-                    assert tabs.widget(0).model().headers[-2:] == ("Word", "Count")
+                    headers = tabs.widget(0).model().headers
+                    assert headers[4:6] == ("Word", "Count")
+                    if mode == "dynamic":
+                        assert headers[-1] == "New 1T" and positions[0].metric == 0
+                    if mode == "known_kanji":
+                        assert headers[-1] == "Unfamiliar kanji" and positions[0].metric == 1
                     assert (positions[0].word, positions[0].frequency) == ("犬", 3)
                 assert (note.id, field, note[field], expected) in fields
                 if note.id == kanji.id:
-                    expected_fields = {"Frequency", *destinations.values()} if stories else {"Frequency"}
+                    expected_fields = {"Frequency", "My examples"}
+                    if stories:
+                        expected_fields.update(destinations.values())
                     assert {row.name for row in fields} == expected_fields
                 assert col.undo_status().last_step == before
                 assert col.get_note(note.id).fields == old_fields and col.get_card(cid).due == old_due
@@ -257,7 +290,7 @@ def run_smoke(archive, directory):
                     col.update_card(card)
                     QTimer.singleShot(0, dismiss_stale)
                 if accept:
-                    if frequency and not stale:
+                    if has_report and not stale:
                         QTimer.singleShot(0, inspect_report)
                     next(button for button in buttons.buttons() if button.text() == "Apply").click()
                 else:
@@ -302,6 +335,8 @@ def run_smoke(archive, directory):
             assert col.get_note(learned.id)["Expression"] == learned["Expression"]
         if note.id == kanji.id:
             saved = col.get_note(note.id)
+            assert saved["Examples"] == "unchanged"
+            assert saved["My examples"] == '<br><span style="color:lightgreen">犬[いぬ]</span>: dog; hound<br>'
             assert saved["KoohiiStory1"] == "My story" and saved["Koohii Story 2"] == ""
             if stories:
                 assert "<em>large</em>" in saved["Book story"]
@@ -323,10 +358,10 @@ def run_smoke(archive, directory):
                     dialog.reject()
 
         step = col.undo_status().last_step
-        QTimer.singleShot(0, inspect_report if frequency else close_empty_preview)
+        QTimer.singleShot(0, inspect_report if has_report else close_empty_preview)
         commands[name].trigger()
         assert not errors, errors
-        if frequency:
+        if has_report:
             assert len(reports) == 2 and reports[0].startswith("Sorting complete.")
             assert "already up to date" in reports[1]
             assert reports[0].splitlines()[1:] == reports[1].splitlines()[1:]
@@ -336,16 +371,37 @@ def run_smoke(archive, directory):
         wait_for(lambda: col.get_note(note.id).fields == old_fields and not mw.progress.busy())
         assert col.get_card(cid).due == old_due
 
+    def inspect_stats():
+        dialog = app.activeModalWidget()
+        try:
+            assert isinstance(dialog, addon.StatisticsDialog)
+            bars = dialog.findChildren(QProgressBar)
+            assert len(bars) == 7
+            assert (bars[0].value(), bars[0].maximum()) == (1, 3)
+            assert (bars[1].value(), bars[1].maximum()) == (0, 1)
+            assert sum(b.value() for b in bars[-3:]) == 2
+        except Exception as error:
+            stats_errors.append(error)
+        finally:
+            dialog.reject()
+
     # Simulate a system without MeCab while retaining the installed fallback resolver.
     with patch.object(finder.shutil, "which", return_value=None), patch.object(
         finder, "default_hardcoded_paths", return_value=()
     ), patch.object(basic, "find_best_dic_dir", return_value=str(finder.SUPPORT_DIR)):
         trigger_and_undo("Sort sentences", sentence, "Comment", "0", 0)
-        QTimer.singleShot(0, select_frequency)
-        commands["Settings…"].trigger()
-        saved_config["sentence_sort"] = "word_frequency"
-        assert addon.get_config() == saved_config
-        trigger_and_undo("Sort sentences", sentence, "Comment", "0", 1)
+        for mode in ("combined", "known_kanji", "dynamic", "word_frequency"):
+            QTimer.singleShot(0, lambda: select_order(mode))
+            commands["Settings…"].trigger()
+            saved_config["sentence_sort"] = mode
+            assert addon.get_config() == saved_config
+            trigger_and_undo("Sort sentences", sentence, "Comment", "0", 1)
+        stats_errors = []
+        before_stats = col.undo_status().last_step
+        QTimer.singleShot(0, inspect_stats)
+        commands["Statistics…"].trigger()
+        assert not stats_errors, stats_errors
+        assert col.undo_status().last_step == before_stats
         assert Path(finder.find_executable("mecab")).parent == installed / "src/mecab_controller/support"
     toggle_stories(False)
     trigger_and_undo("Sort kanji", kanji, "Frequency", "1", 1, stories=False)

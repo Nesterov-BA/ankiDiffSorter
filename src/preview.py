@@ -60,8 +60,18 @@ class PreviewDialog(QDialog):
                 label("Text", "Текст"), label("Card ID", "ID карточки"),
                 label("Current", "Сейчас"), label("Proposed", "После применения"),
             )
-            if plan.sentence_sort == "word_frequency":
+            if plan.sentence_sort and plan.sentence_sort != "difficulty":
                 position_headers += (label("Word", "Слово"), label("Count", "Вхождений"))
+                if plan.sentence_sort != "word_frequency":
+                    position_headers += (label("Unknown words", "Незнакомых слов"),)
+                if plan.sentence_sort == "known_kanji":
+                    position_headers += (label("Unfamiliar kanji", "Незнакомых кандзи"),)
+                elif plan.sentence_sort == "dynamic":
+                    position_headers += (label("New 1T", "Новых 1T"),)
+                    layout.addWidget(QLabel(label(
+                        "Unknown words and new 1T sentences are projected at each step.",
+                        "Число незнакомых слов и новых 1T рассчитано на момент каждого шага.",
+                    )))
             note_count = len({row.note_id for row in plan.fields})
             for caption, headers, rows, wide_columns in (
                 (label("Card positions", "Позиции карточек") + f" ({len(positions)})",

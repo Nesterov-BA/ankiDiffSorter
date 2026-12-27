@@ -518,8 +518,9 @@ def test_kanji_counts_unique_source_notes_and_scopes_new_cards(collection):
         col, mining, ("Word", "Back"), {"Word": "日本本", "Back": "source"}, ("Word", "Back")
     )
     col.set_deck([source.cards()[1].id], mining_child)
-    add_note(col, mining_child, ("Word",), {"Word": "日本本"})
-    add_note(col, elsewhere, ("Word",), {"Word": "日日日日"})
+    add_note(col, mining_child, ("Word",), {"Word": "日本本木月犬"})
+    add_note(col, elsewhere, ("Word",), {"Word": "日日日日猫"})
+    add_note(col, elsewhere, ("Kanji",), {"Kanji": "犬"})
 
     book = add_note(col, kanji_child, KANJI_FIELDS, {"Kanji": "本", "Keyword": "book"}, ("Kanji", "Keyword"))
     sun = add_note(col, kanji, KANJI_FIELDS, {"Kanji": "日", "Keyword": "sun"})
@@ -552,10 +553,43 @@ def test_kanji_counts_unique_source_notes_and_scopes_new_cards(collection):
     queued = col.sched.get_queued_cards(fetch_limit=2)
     assert [entry.card.id for entry in queued.cards] == [in_scope.id, sun.cards()[0].id]
     assert {cid: card_snapshot(col, cid) for cid in unchanged} == unchanged
+    plan, _ = get_diff.plan_kanji("Mining", "Word", "Kanji", "Kanji")
+    assert not plan.fields and not plan.positions
+    assert plan.missing_kanji == [("犬", 1)]
 
     col.undo()
     assert col.get_note(book.id)["Frequency"] == ""
     assert card_snapshot(col, in_scope.id) == original
+
+
+def test_missing_kanji_in_empty_deck_are_complete_and_count_visible_text_once_per_note(collection):
+    col = collection
+    mining = col.decks.id("Mining::Child")
+    col.decks.id("Kanji")
+    singles = "一二三四五六七八九十百千〇𠮷"
+    term = f'<b title="偽">{singles}</b>犬[いぬ]犬かな々123[sound:猫.mp3]&#x5c71;'
+    add_note(col, mining, ("Term", "Back"), {"Term": term, "Back": "海"}, ("Term", "Back"))
+    add_note(col, mining, ("Term",), {"Term": "山犬"})
+    before = col.undo_status().last_step
+    plan, ranks = get_diff.plan_kanji("Mining", "Term", "Kanji", "Character")
+    assert not ranks and not plan.positions and not plan.fields
+    assert plan.has_frequency_report
+    assert plan.missing_kanji == [("犬", 3), ("山", 2)] + [(c, 1) for c in sorted(singles)]
+    get_diff.apply_plan(col, "Sort kanji", plan)
+    assert col.undo_status().last_step == before
+
+
+def test_missing_kanji_all_covered_without_new_cards(collection):
+    col = collection
+    add_note(col, col.decks.id("Mining"), ("Word",), {"Word": "犬と猫"})
+    for queue, value in [(1, "犬"), (2, "<b>猫</b>")]:
+        note = add_note(col, col.decks.id("Kanji::Child"), ("Character",), {"Character": value})
+        card = note.cards()[0]
+        card.queue = card.type = queue
+        col.update_card(card)
+    plan, ranks = get_diff.plan_kanji("Mining", "Word", "Kanji", "Character")
+    assert plan.has_frequency_report and plan.missing_kanji == []
+    assert not ranks and not plan.positions and not plan.fields
 
 
 def test_stories_share_preview_undo_and_preserve_existing_text(collection, tmp_path, monkeypatch):
@@ -836,7 +870,7 @@ def test_missing_mecab_does_not_block_kanji(collection, monkeypatch):
     mining = col.decks.id("Mining")
     kanji = col.decks.id("Kanji")
     add_note(col, mining, MINING_FIELDS, {"Word": "犬", "Sentence": "犬"})
-    add_note(col, kanji, KANJI_FIELDS, {"Kanji": "犬"})
+    add_note(col, kanji, (*KANJI_FIELDS, "Examples"), {"Kanji": "犬"})
 
     def missing(_name):
         raise FileNotFoundError("missing executable")
@@ -845,7 +879,11 @@ def test_missing_mecab_does_not_block_kanji(collection, monkeypatch):
     with pytest.raises(basic_mecab_controller.MecabProcessError, match="missing executable"):
         get_diff.calculate_notes_difficulties("Mining", "Sentence", [], [])
 
-    assert get_diff.sort_kanji_deck_by_mining_freq("Mining", "Word", "Kanji", "Kanji") == [("犬", 1)]
+    args = ("Mining", "Word", "Kanji", "Kanji")
+    plan, _ = get_diff.plan_kanji(*args, story_config={"sentence_field": "Sentence"})
+    assert plan.example_frequency_unavailable
+    assert any(change.name == "Examples" and "犬" in change.after for change in plan.fields)
+    assert get_diff.sort_kanji_deck_by_mining_freq(*args) == [("犬", 1)]
 
 
 def test_generated_field_cannot_create_cards(collection, controller):
@@ -867,3 +905,218 @@ def test_generated_field_cannot_create_cards(collection, controller):
     assert col.get_note(note.id).card_ids() == original
     assert col.get_note(note.id)["Comment"] == ""
     assert not col.undo_status().redo
+
+
+def test_kanji_examples_refresh_legacy_limit_and_undo(collection):
+    col = collection
+    mining = col.decks.id("Mining::Child")
+    kanji = col.decks.id("Kanji::Child")
+    source_fields = ("Word", "WordReading", "PrimaryDefinition")
+    glossary = (
+        '<div data-sc-content="sense-group"><span data-sc-content="part-of-speech-info">noun</span>'
+        '<ul class="list" data-sc-content="glossary"><li>movement (of the body)</li>'
+        '<li><b>action</b></li><li>motion</li><li>gesture</li></ul>'
+        '<div data-sc-content="example-sentence">Example</div></div>'
+        '<ul data-sc-content="glossary"><li>later sense</li></ul>'
+    )
+    words = [
+        ("動作", "動作[どうさ]", glossary),
+        ("動作", "動作[どうさ]", "duplicate"),
+        ("行動", "行動[こうどう]", "action; conduct"),
+        ("動く", "動[うご]く", "move &amp; &lt;go&gt;"),
+        ("動物", "どうぶつ", "animal"),
+        ("運動", "運動[うんどう]", "exercise"),
+        ("自動", "自動[じどう]", "automatic"),
+    ]
+    for row in words:
+        add_note(col, mining, source_fields, dict(zip(source_fields, row)), ("Word", "WordReading"))
+    add_note(col, col.decks.id("Other"), ("Word",), {"Word": "作品"})
+    fields = (*KANJI_FIELDS, "Examples")
+    legacy = '<br>' + '<span style="color:lightgreen">動作[どうさ]</span>: old<br>' * 6
+    motion = add_note(col, kanji, fields, {"Kanji": "動", "Examples": legacy})
+    work = add_note(col, kanji, fields, {"Kanji": "作", "Examples": "<br>"})
+    custom = add_note(col, kanji, fields, {"Kanji": "動", "Examples": legacy + "My notes"})
+    review = work.cards()[0]
+    review.queue = review.type = 2
+    review.ivl = 32
+    col.update_card(review)
+    before = card_snapshot(col, review.id)
+    model = motion.note_type()
+    model["tmpls"][0]["afmt"] = "{{furigana:Examples}}"
+    col.models.save(model)
+
+    args = ("Mining", "Word", "Kanji", "Kanji")
+    plan, ranks = get_diff.plan_kanji(*args)
+    assert ranks == [("動", 7)]
+    first = '<span style="color:lightgreen">動作[どうさ]</span>: movement (of the body); action; motion; gesture<br>'
+    expected = (
+        "<br>" + first +
+        '<span style="color:lightgreen">行動[こうどう]</span>: action; conduct<br>'
+        '<span style="color:lightgreen">動[うご]く</span>: move &amp; &lt;go&gt;<br>'
+        '<span style="color:lightgreen">動物[どうぶつ]</span>: animal<br>'
+        '<span style="color:lightgreen">運動[うんどう]</span>: exercise<br>'
+    )
+    assert (motion.id, "Examples", legacy, expected) in plan.fields
+    assert col.get_note(motion.id)["Examples"] == legacy
+    get_diff.apply_plan(col, "Sort kanji", plan)
+    assert col.get_note(motion.id)["Examples"] == expected
+    assert "<rt>どうさ</rt>" in col.get_note(motion.id).cards()[0].answer()
+    assert col.get_note(custom.id)["Examples"] == custom["Examples"]
+    assert col.get_note(work.id)["Examples"] == "<br>" + first
+    assert card_snapshot(col, review.id) == before
+    repeated, _ = get_diff.plan_kanji(*args)
+    assert not repeated.fields and not repeated.positions
+    col.undo()
+    for note in (motion, work, custom):
+        assert col.get_note(note.id).fields == note.fields
+
+
+def test_examples_on_suspended_cards_custom_field_and_disabled(collection):
+    col = collection
+    deck = col.decks.id("Kanji")
+    note = add_note(col, deck, ("Kanji", "Samples", "Examples"), {"Kanji": "山"})
+    col.sched.suspend_cards(note.card_ids())
+    mining = col.decks.id("Mining")
+    add_note(col, mining, ("Key", "WordReading", "PrimaryDefinition"), {
+        "Key": "山山", "WordReading": "山山[やまやま]",
+        "PrimaryDefinition": '<ul data-sc-content="glossary"><li>mountains</li></ul>',
+    })
+    add_note(col, mining, ("Word", "WordReadingHiragana"), {"Word": "山道", "WordReadingHiragana": "やまみち"})
+    args = ("Mining", "Word", "Kanji", "Kanji")
+    disabled, _ = get_diff.plan_kanji(*args, story_config={"examples_field": ""})
+    assert not disabled.fields
+    plan, ranks = get_diff.plan_kanji(*args, story_config={"examples_field": "Samples", "stories_enabled": False})
+    expected = ('<br><span style="color:lightgreen">山山[やまやま]</span>: mountains<br>'
+                '<span style="color:lightgreen">山道[やまみち]</span><br>')
+    assert not ranks and not plan.positions
+    assert plan.fields == [(note.id, "Samples", "", expected)]
+    get_diff.apply_plan(col, "Sort kanji", plan)
+    assert col.get_note(note.id)["Samples"] == expected
+    assert col.get_note(note.id)["Examples"] == ""
+    col.undo()
+    assert col.get_note(note.id).fields == note.fields
+
+
+@pytest.mark.parametrize("name", ["Kanji", "Word", "PrimaryDefinition", "Frequency", "KoohiiStory1", "Keyword"])
+def test_examples_reject_input_and_output_collisions(collection, name):
+    with pytest.raises(ValueError):
+        get_diff.plan_kanji("Mining", "Word", "Kanji", "Kanji", story_config={"examples_field": name})
+
+
+def test_examples_preserve_compound_reading_and_leave_unmatched_notes_alone(collection):
+    col = collection
+    deck = col.decks.id("Kanji")
+    add_note(col, col.decks.id("Mining"), ("Word", "WordReading", "PrimaryDefinition"), {
+        "Word": "行き方", "WordReading": "行[い]き 方[かた]",
+        "PrimaryDefinition": "<ul data-sc-content='glossary'><li>directions</li></ul>",
+    })
+    fields = (*KANJI_FIELDS, "Examples")
+    target = add_note(col, deck, fields, {"Kanji": "方"})
+    old = '<br><span style="color:lightgreen">犬[いぬ]</span>: dog<br>'
+    add_note(col, deck, fields, {"Kanji": "犬", "Examples": old})
+    plan, _ = get_diff.plan_kanji("Mining", "Word", "Kanji", "Kanji")
+    assert [change for change in plan.fields if change.name == "Examples"] == [
+        (target.id, "Examples", "", '<br><span style="color:lightgreen">行[い]き 方[かた]</span>: directions<br>'),
+    ]
+
+
+def _mark_review(col, note):
+    card = note.cards()[0]
+    card.type = card.queue = 2
+    card.ivl = 8
+    col.update_card(card)
+
+
+@pytest.mark.parametrize("order,expected", [
+    ("combined", ["猫", "犬", "山", "鳥"]),
+    ("dynamic", ["犬", "山", "猫", "鳥"]),
+    ("known_kanji", ["鳥", "猫", "犬", "山"]),
+])
+def test_learning_orders_and_undo(collection, controller, order, expected):
+    col = collection
+    mining = col.decks.id("Mining::Child")
+    characters = col.decks.id("Characters::Child")
+    _mark_review(col, add_note(col, characters, ("Symbol",), {"Symbol": "鳥"}))
+    add_note(col, characters, ("Symbol",), {"Symbol": "犬"})
+    notes = []
+    for word, sentence in [("猫", "猫、猫、猫、猫、猫"), ("犬", "犬"), ("山", "犬と山"), ("鳥", "犬と鳥")]:
+        note = add_note(col, mining, MINING_FIELDS, {"Word": word, "Sentence": sentence})
+        notes.append(note)
+        card = note.cards()[0]
+        card.due = 99
+        col.update_card(card)
+    other = add_note(col, mining, MINING_FIELDS, {"Word": "水", "Sentence": "犬、山、水"})
+    col.sched.suspend_cards(other.card_ids())
+    original = card_snapshot(col, other.card_ids()[0])
+    args = ("Mining", "Sentence", [], [])
+    config = dict(sentence_sort=order, kanji_deck="Characters", kanji_field="Symbol")
+    plan = get_diff.plan_sentences(*args, **config)
+    assert plan.has_frequency_report
+    assert [p.word for p in plan.positions] == expected
+    assert plan.fields == get_diff.plan_sentences(*args).fields
+    if order == "dynamic":
+        assert [(p.unknowns, p.metric) for p in plan.positions] == [(1, 2), (1, 1), (1, 0), (1, 0)]
+    if order == "known_kanji":
+        assert [p.metric for p in plan.positions] == [0, 1, 1, 1]
+    get_diff.apply_plan(col, "Sort", plan)
+    assert [col.get_card(n.card_ids()[0]).due for n in notes] == [expected.index(n["Word"]) + 1 for n in notes]
+    assert card_snapshot(col, other.card_ids()[0]) == original
+    repeated = get_diff.plan_sentences(*args, **config)
+    assert not repeated.positions and not repeated.fields
+    col.undo()
+    for note in notes:
+        assert col.get_note(note.id).fields == note.fields and col.get_card(note.card_ids()[0]).due == 99
+
+
+def test_statistics_are_read_only_and_share_review_reading_and_deduplication(collection, controller):
+    col = collection
+    deck = col.decks.id("Words::Child")
+    chars = col.decks.id("Characters")
+    config = dict(deck_name="Words", word_field="Term", sentence_field="Text",
+                  kanji_deck="Characters", kanji_field="Symbol", examples_field="Samples")
+    fields = ("Term", "Text", "TermReadingHiragana")
+    _mark_review(col, add_note(col, deck, fields, {"Term": "君", "TermReadingHiragana": "くん", "Text": "君"}))
+    add_note(col, deck, fields, {"Term": "犬", "Text": "犬と犬"})
+    add_note(col, deck, fields, {"Term": "猫", "Text": "犬[いぬ]と犬"})
+    add_note(col, deck, fields, {"Term": "山", "Text": "犬と猫"})
+    add_note(col, deck, fields, {"Term": "犬", "Text": "くん"})
+    add_note(col, col.decks.id("Elsewhere"), fields, {"Term": "他", "Text": "鳥"})
+    _mark_review(col, add_note(col, chars, ("Symbol", "Samples"), {"Symbol": "犬", "Samples": "dog"}))
+    add_note(col, chars, ("Symbol", "Samples"), {"Symbol": "猫", "Samples": "<br>"})
+    step = col.undo_status().last_step
+    assert get_diff.collection_stats(config) == get_diff.CollectionStats(1, 4, 1, 2, 2, 6, 2, 5, 2, 1, 1, 1)
+    assert col.undo_status().last_step == step
+
+
+def test_empty_collection_statistics(collection):
+    collection.decks.id("Mining")
+    collection.decks.id("Kanji")
+    stats = get_diff.collection_stats(dict(deck_name="Mining", word_field="Word", sentence_field="Sentence",
+                                           kanji_deck="Kanji", kanji_field="Kanji", examples_field=""))
+    assert stats == get_diff.CollectionStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None)
+
+
+@pytest.mark.parametrize("order,expected", [
+    ("added", "大学"), ("frequency", "学校"), ("known_frequency", "学生"),
+])
+def test_example_order_selected_before_five_word_limit(collection, controller, order, expected):
+    col = collection
+    mining = col.decks.id("Mining")
+    deck = col.decks.id("Kanji")
+    for word in ("大学", "数学", "科学", "学者", "見学", "学校", "学生"):
+        note = add_note(col, mining, ("Word", "Sentence"), {
+            "Word": word, "Sentence": "学校、学校、学生" if word != "学生" else "学生と犬",
+        })
+        if word in ("学生", "数学"):
+            _mark_review(col, note)
+    target = add_note(col, deck, (*KANJI_FIELDS, "Examples"), {"Kanji": "学"})
+    config = dict(example_order=order, sentence_field="Sentence")
+    plan, ranks = get_diff.plan_kanji("Mining", "Word", "Kanji", "Kanji", story_config=config)
+    assert ranks == [("学", 7)]
+    value = next(change.after for change in plan.fields if change.name == "Examples")
+    assert value.startswith(f'<br><span style="color:lightgreen">{expected}</span>')
+    assert value.count("lightgreen") == 5
+    get_diff.apply_plan(col, "Sort kanji", plan)
+    assert col.get_note(target.id)["Examples"] == value
+    col.undo()
+    assert col.get_note(target.id).fields == target.fields
